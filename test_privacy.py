@@ -17,7 +17,7 @@ DEVIN_DB = "/home/acho/.local/share/devin/cli/sessions.db"
 CLAUDE_ROOT = Path("/home/acho/.claude/projects")
 NODE_KEYS = {"id", "agent", "title", "project", "start", "end", "size", "source"}
 EDGE_KEYS = {"a", "b", "kind"}
-TEST_DATES = ["2026-07-01", "2026-09-15", "2026-11-27"]
+TEST_DATES = ["2026-10-01", "2026-11-01", "2026-11-27"]
 
 
 def readonly(path):
@@ -111,6 +111,36 @@ class GraphTestCase(unittest.TestCase):
         self.assertLess(GRAPH_PATH.stat().st_size, 5 * 1024 * 1024)
         print(f"key_allowlist nodes={len(self.nodes)} edges={len(self.edges)} graph_bytes={GRAPH_PATH.stat().st_size}")
 
+    def test_no_node_title_is_message_content(self):
+        node_title_count = sum(1 for node in self.nodes if len(node["title"]) >= 40)
+        titles = sorted({node["title"] for node in self.nodes if len(node["title"]) >= 40})
+        separator = "\0"
+        contents = []
+        scanned_rows = 0
+        scanned_chars = 0
+        con = readonly(HERMES_DB)
+        try:
+            for (content,) in con.execute("SELECT content FROM messages WHERE content IS NOT NULL"):
+                if not isinstance(content, str):
+                    continue
+                scanned_rows += 1
+                scanned_chars += len(content)
+                contents.append(content)
+        finally:
+            con.close()
+        if any(separator in title for title in titles):
+            scan_mode = "row-wise"
+            leaks = sorted({title for content in contents for title in titles if title in content})
+        else:
+            scan_mode = "joined-rows"
+            bounded_corpus = separator.join(contents)
+            leaks = [title for title in titles if title in bounded_corpus]
+        print(
+            f"title_scan node_titles_len_ge40={node_title_count} unique_titles={len(titles)} "
+            f"rows={scanned_rows} chars={scanned_chars} scan_mode={scan_mode} matches={len(leaks)} matches=0-required"
+        )
+        self.assertEqual(len(leaks), 0, "node titles appear in message content")
+
     def test_no_message_content_leak(self):
         con = readonly(HERMES_DB)
         try:
@@ -135,7 +165,7 @@ class GraphTestCase(unittest.TestCase):
                     continue
                 candidate = content[position:position + 40]
                 if self.graph_text[graph_position:graph_position + 40] == candidate:
-                    leaks.append((row_index, candidate))
+                    leaks.append((row_index, position, graph_position))
                     break
         print(f"privacy_scan bodies={len(rows)} window_chars=40 rows_with_matches={len(leaks)} matches=0-required")
         self.assertEqual(leaks, [])
@@ -180,6 +210,25 @@ class RenderedTimeAxisTest(unittest.TestCase):
         if getattr(cls, "server", None):
             cls.server.shutdown()
             cls.server.server_close()
+
+    def test_empty_gap_skip_playback(self):
+        gaps = self.cdp.evaluate("window.atlasEmptyGaps")
+        if not gaps:
+            self.skipTest("current graph has no empty stretch longer than seven days")
+        gap = max(gaps, key=lambda item: item["skippedDays"])
+        start = datetime.fromisoformat(gap["start"].replace("Z", "+00:00")).timestamp()
+        end = datetime.fromisoformat(gap["end"].replace("Z", "+00:00")).timestamp()
+        candidate = start + 3600
+        jumped = self.cdp.evaluate(f"window.atlasSkipEmptyForward({candidate:.3f})")
+        self.assertAlmostEqual(jumped, end, places=2)
+        stats = self.cdp.evaluate(f"window.atlasSetTime({jumped:.3f})")
+        label = self.cdp.evaluate("document.getElementById('date-label').textContent")
+        self.assertIn("jumped", label)
+        self.assertIsNotNone(stats.get("lastJump"))
+        print(
+            f"empty_gap_skip gaps={len(gaps)} tested_skip_days={gap['skippedDays']:.1f} "
+            "date_label_shows_jump=yes"
+        )
 
     def test_rendered_visible_counts_monotonic_and_exact(self):
         rendered_counts = []

@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 out/test*.png
 out/chromium-*.log
+out/verify/
+out/.tmp/

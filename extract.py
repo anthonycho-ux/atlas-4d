@@ -83,7 +83,7 @@ def load_hermes():
             con.execute(
                 """
                 SELECT id, source, parent_session_id, started_at, ended_at,
-                       message_count, tool_call_count, title, cwd, git_repo_root,
+                       message_count, tool_call_count, cwd, git_repo_root,
                        last_activity_at
                 FROM sessions
                 """
@@ -104,7 +104,6 @@ def load_hermes():
             ended_at,
             message_count,
             tool_call_count,
-            title,
             cwd,
             git_repo_root,
             last_activity_at,
@@ -120,7 +119,7 @@ def load_hermes():
                 {
                     "id": f"hermes:{session_id}",
                     "agent": "hermes",
-                    "title": redact_text(title, "untitled hermes session"),
+                    "title": f"{basename_project(git_repo_root or cwd)} session",
                     "project": basename_project(git_repo_root or cwd),
                     "start": round(start, 3),
                     "end": round(end, 3),
@@ -165,10 +164,10 @@ def load_devin():
         )
         rows = list(
             con.execute(
-                "SELECT id, working_directory, created_at, last_activity_at, title FROM sessions"
+                "SELECT id, working_directory, created_at, last_activity_at FROM sessions"
             )
         )
-        for session_id, working_directory, created_at, last_activity_at, title in rows:
+        for session_id, working_directory, created_at, last_activity_at in rows:
             start = finite_time(created_at)
             if start is None:
                 continue
@@ -179,7 +178,7 @@ def load_devin():
                 {
                     "id": f"devin:{session_id}",
                     "agent": "devin",
-                    "title": redact_text(title, "untitled devin session"),
+                    "title": f"{basename_project(working_directory)} session",
                     "project": basename_project(working_directory),
                     "start": round(start, 3),
                     "end": round(end, 3),
@@ -201,20 +200,6 @@ def parse_iso_timestamp(value):
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
-
-
-def user_text(content):
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-                parts.append(item["text"])
-        return "\n".join(parts)
-    return ""
 
 
 def normalize_project_tokens(encoded):
@@ -289,8 +274,6 @@ def load_claude():
             first_ts = None
             last_ts = None
             summary_title = None
-            generated_title = None
-            first_user = None
             try:
                 with path.open("r", encoding="utf-8", errors="replace") as handle:
                     for line in handle:
@@ -306,17 +289,6 @@ def load_claude():
                             last_ts = ts
                         if summary_title is None and obj.get("type") == "summary" and obj.get("summary"):
                             summary_title = str(obj.get("summary"))
-                        if generated_title is None:
-                            if obj.get("aiTitle"):
-                                generated_title = str(obj.get("aiTitle"))
-                            elif obj.get("customTitle"):
-                                generated_title = str(obj.get("customTitle"))
-                        if first_user is None and obj.get("type") == "user":
-                            message = obj.get("message")
-                            if isinstance(message, dict):
-                                text = user_text(message.get("content"))
-                                if text.strip():
-                                    first_user = text
             except OSError:
                 continue
 
@@ -325,13 +297,14 @@ def load_claude():
             if end < start:
                 end = start
             decoded_path = decode_claude_project_path(project_dir)
-            title = summary_title or generated_title or first_user
+            project = basename_project(decoded_path)
+            title = summary_title or f"{project} session"
             nodes.append(
                 {
                     "id": f"claude:{rel}",
                     "agent": "claude",
                     "title": redact_text(title, "untitled claude session"),
-                    "project": basename_project(decoded_path),
+                    "project": project,
                     "start": round(start, 3),
                     "end": round(end, 3),
                     "size": line_count,

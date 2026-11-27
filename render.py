@@ -22,12 +22,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 OUT = ROOT / "out"
+TMP_ROOT = OUT / ".tmp"
 WIDTH = 1280
 HEIGHT = 720
 FPS = 10
 DURATION_SECONDS = 15
 FRAME_COUNT = FPS * DURATION_SECONDS
-DATES = ["2026-07-01", "2026-09-15", "2026-11-27"]
+DATES = ["2026-10-01", "2026-11-01", "2026-11-27"]
 
 
 def free_port():
@@ -191,7 +192,8 @@ def chromium_binary():
 def launch_browser(url, log_path):
     chromium = chromium_binary()
     debug_port = free_port()
-    profile = tempfile.TemporaryDirectory(prefix="atlas-chromium-")
+    TMP_ROOT.mkdir(parents=True, exist_ok=True)
+    profile = tempfile.TemporaryDirectory(prefix="atlas-chromium-", dir=TMP_ROOT)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = open(log_path, "ab")
     command = [
@@ -310,6 +312,57 @@ def iso_from_seconds(seconds):
     return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def empty_time_gaps(ordered_starts):
+    gap_seconds = 7 * 86400
+    return [
+        (previous, following)
+        for previous, following in zip(ordered_starts, ordered_starts[1:])
+        if following - previous > gap_seconds
+    ]
+
+
+def compressed_playback_times(starts, frame_count):
+    ordered = sorted(set(starts))
+    if len(ordered) < 2 or frame_count < 2:
+        return [ordered[0] if ordered else 0.0] * frame_count, 0, 0.0, 0.0
+    real_cursor = ordered[0]
+    compressed_cursor = 0.0
+    segments = []
+    skipped_total = 0.0
+    gap_count = 0
+    for previous, following in empty_time_gaps(ordered):
+        jump_start = previous
+        if jump_start > real_cursor:
+            length = jump_start - real_cursor
+            segments.append((compressed_cursor, compressed_cursor + length, real_cursor))
+            compressed_cursor += length
+        skipped_total += following - jump_start
+        gap_count += 1
+        real_cursor = following
+    if ordered[-1] > real_cursor:
+        length = ordered[-1] - real_cursor
+        segments.append((compressed_cursor, compressed_cursor + length, real_cursor))
+        compressed_cursor += length
+    compressed_duration = compressed_cursor
+    real_duration = ordered[-1] - ordered[0]
+    if compressed_duration <= 0 or not segments:
+        return [ordered[-1]] * frame_count, gap_count, skipped_total, real_duration
+
+    def at_compressed_time(target):
+        for compressed_start, compressed_end, real_start in segments:
+            if target < compressed_end or compressed_end == compressed_duration:
+                return real_start + max(0.0, target - compressed_start)
+        return ordered[-1]
+
+    times = [
+        at_compressed_time(compressed_duration * index / (frame_count - 1))
+        for index in range(frame_count)
+    ]
+    times[0] = ordered[0]
+    times[-1] = ordered[-1]
+    return times, gap_count, skipped_total, real_duration
+
+
 def main():
     graph = json.loads((WEB / "graph.json").read_text(encoding="utf-8"))
     nodes = graph["nodes"]
@@ -351,11 +404,29 @@ def main():
         cdp.command("Page.navigate", {"url": f"http://127.0.0.1:{web_port}/?t={urllib.parse.quote(initial_iso)}&static=1"})
         wait_until_ready(cdp)
         frame_paths = []
-        with tempfile.TemporaryDirectory(prefix="atlas-frames-") as frame_dir:
+        TMP_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="atlas-frames-", dir=TMP_ROOT) as frame_dir:
             frame_root = Path(frame_dir)
-            for index in range(FRAME_COUNT):
-                seconds = min_start + (max_start - min_start) * index / max(1, FRAME_COUNT - 1)
-                cdp.evaluate(f"window.atlasSetTime({seconds:.3f})")
+            node_starts = [node["start"] for node in nodes]
+            frame_times, empty_gap_count, skipped_seconds, real_seconds = compressed_playback_times(
+                node_starts, FRAME_COUNT
+            )
+            playback_gaps = empty_time_gaps(sorted(set(node_starts)))
+            for index, seconds in enumerate(frame_times):
+                crossed_gap = None
+                if index:
+                    previous_time = frame_times[index - 1]
+                    crossed = [
+                        gap for gap in playback_gaps
+                        if previous_time <= gap[0] and seconds >= gap[1]
+                    ]
+                    crossed_gap = crossed[-1] if crossed else None
+                if crossed_gap:
+                    cdp.evaluate(
+                        f"window.atlasSetTimeWithJump({seconds:.3f}, {crossed_gap[0]:.3f}, {crossed_gap[1]:.3f})"
+                    )
+                else:
+                    cdp.evaluate(f"window.atlasSetTime({seconds:.3f})")
                 time.sleep(0.025)
                 frame_path = frame_root / f"frame_{index:04d}.png"
                 capture(cdp, frame_path)
@@ -379,7 +450,11 @@ def main():
             encoded = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if encoded.returncode:
                 raise RuntimeError(encoded.stderr[-2000:])
-        print(f"mp4: path={mp4} frames={FRAME_COUNT} fps={FPS} duration={DURATION_SECONDS}s")
+        print(
+            f"mp4: path={mp4} frames={FRAME_COUNT} fps={FPS} duration={DURATION_SECONDS}s "
+            f"empty_gaps={empty_gap_count} skipped_days={skipped_seconds / 86400:.1f} "
+            f"compressed_days={(real_seconds - skipped_seconds) / 86400:.1f} real_days={real_seconds / 86400:.1f}"
+        )
         print("render_complete")
         return 0
     finally:

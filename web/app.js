@@ -210,6 +210,38 @@ async function boot() {
 
   const minT = Math.min(...nodes.map((node) => node.start));
   const maxT = Math.max(...nodes.map((node) => node.start));
+  const startTimes = [...new Set(nodes.map((node) => node.start))].sort((a, b) => a - b);
+  const emptyGapSeconds = 7 * 86400;
+  const emptyGaps = [];
+  for (let i = 0; i + 1 < startTimes.length; i += 1) {
+    const gap = startTimes[i + 1] - startTimes[i];
+    if (gap > emptyGapSeconds) {
+      const start = startTimes[i];
+      const end = startTimes[i + 1];
+      emptyGaps.push({ start, end, skippedDays: (end - start) / 86400 });
+    }
+  }
+  let jumpNotice = '';
+  let jumpNoticeUntil = 0;
+  let lastJump = null;
+  function noteJump(from, to, skippedDays) {
+    lastJump = {
+      from: isoDateTime(from),
+      to: isoDateTime(to),
+      skippedDays
+    };
+    jumpNotice = `jumped ${Math.round(skippedDays)}d empty`;
+    jumpNoticeUntil = performance.now() + 3000;
+  }
+  function skipEmptyForward(candidate) {
+    for (const gap of emptyGaps) {
+      if (candidate > gap.start && candidate < gap.end) {
+        noteJump(gap.start, gap.end, gap.skippedDays);
+        return gap.end;
+      }
+    }
+    return candidate;
+  }
   const params = new URLSearchParams(window.location.search);
   let currentTime = parseQueryTime(params.get('t'), maxT);
   currentTime = Math.min(maxT, Math.max(minT, currentTime));
@@ -289,7 +321,8 @@ async function boot() {
     edgeGeometry.attributes.color.needsUpdate = true;
 
     if (Math.abs(Number(scrub.value) - currentTime) > 1800) scrub.value = String(Math.round(currentTime));
-    dateLabel.textContent = shortDate(currentTime);
+    const jumpSuffix = jumpNotice && performance.now() < jumpNoticeUntil ? ` · ${jumpNotice}` : '';
+    dateLabel.textContent = `${shortDate(currentTime)}${jumpSuffix}`;
     statsEl.textContent = `${visibleCount} visible · ${activeCount} active · ${visibleEdgeCount} edges · ${nodes.length} sessions`;
     document.body.dataset.visibleCount = String(visibleCount);
     document.body.dataset.activeCount = String(activeCount);
@@ -300,7 +333,9 @@ async function boot() {
       visibleCount,
       activeCount,
       visibleEdgeCount,
-      totalCount: nodes.length
+      totalCount: nodes.length,
+      emptyGapCount: emptyGaps.length,
+      lastJump
     };
   }
 
@@ -351,12 +386,24 @@ async function boot() {
     details.hidden = false;
   });
 
+  window.atlasSkipEmptyForward = (seconds) => skipEmptyForward(Number(seconds));
+  window.atlasEmptyGaps = emptyGaps.map((gap) => ({
+    start: isoDateTime(gap.start),
+    end: isoDateTime(gap.end),
+    skippedDays: gap.skippedDays
+  }));
+
   window.atlasSetTime = (seconds) => {
     setPlaying(false);
     updateTime(Number(seconds));
     controls.update();
     renderer.render(scene, camera);
     return window.atlasStats;
+  };
+
+  window.atlasSetTimeWithJump = (seconds, jumpFrom, jumpTo) => {
+    noteJump(Number(jumpFrom), Number(jumpTo), (Number(jumpTo) - Number(jumpFrom)) / 86400);
+    return window.atlasSetTime(seconds);
   };
 
   window.addEventListener('resize', () => {
@@ -380,7 +427,7 @@ async function boot() {
     lastFrame = now;
     if (playing) {
       const daysPerSecond = Number(speedSelect.value) || 7;
-      const next = currentTime + elapsed * daysPerSecond * 86400;
+      const next = skipEmptyForward(currentTime + elapsed * daysPerSecond * 86400);
       if (next >= maxT) {
         updateTime(maxT);
         setPlaying(false);
