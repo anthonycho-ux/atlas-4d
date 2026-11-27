@@ -113,7 +113,9 @@ class GraphTestCase(unittest.TestCase):
 
     def test_no_node_title_is_message_content(self):
         node_title_count = sum(1 for node in self.nodes if len(node["title"]) >= 40)
-        titles = sorted({node["title"] for node in self.nodes if len(node["title"]) >= 40})
+        required_titles = sorted({node["title"] for node in self.nodes if len(node["title"]) >= 40})
+        titles = sorted({node["title"] for node in self.nodes if len(node["title"]) >= 30})
+        self.assertTrue(set(required_titles).issubset(set(titles)))
         separator = "\0"
         contents = []
         scanned_rows = 0
@@ -136,8 +138,9 @@ class GraphTestCase(unittest.TestCase):
             bounded_corpus = separator.join(contents)
             leaks = [title for title in titles if title in bounded_corpus]
         print(
-            f"title_scan node_titles_len_ge40={node_title_count} unique_titles={len(titles)} "
-            f"rows={scanned_rows} chars={scanned_chars} scan_mode={scan_mode} matches={len(leaks)} matches=0-required"
+            f"title_scan node_titles_len_ge40={node_title_count} unique_required={len(required_titles)} "
+            f"stricter_scan_len_ge30={len(titles)} rows={scanned_rows} chars={scanned_chars} "
+            f"scan_mode={scan_mode} matches={len(leaks)} matches=0-required"
         )
         self.assertEqual(len(leaks), 0, "node titles appear in message content")
 

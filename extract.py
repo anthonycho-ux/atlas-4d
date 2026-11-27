@@ -125,6 +125,7 @@ def load_hermes():
                     "end": round(end, 3),
                     "size": size,
                     "source": source or "unknown",
+                    "_fallback_title": True,
                     "_raw_project": basename_project(git_repo_root or cwd),
                     "_raw_id": session_id,
                 }
@@ -184,6 +185,7 @@ def load_devin():
                     "end": round(end, 3),
                     "size": int(counts.get(session_id, 0)),
                     "source": "devin-cli",
+                    "_fallback_title": True,
                     "_raw_project": basename_project(working_directory),
                     "_raw_id": session_id,
                 }
@@ -309,6 +311,7 @@ def load_claude():
                     "end": round(end, 3),
                     "size": line_count,
                     "source": "claude-jsonl",
+                    "_fallback_title": summary_title is None,
                     "_raw_project": basename_project(decoded_path),
                     "_raw_id": rel,
                 }
@@ -372,11 +375,14 @@ def write_graph(nodes, edges):
         project = node["_raw_project"]
         if counts.get(project, 0) < 3:
             project = "other"
+        title = node["title"]
+        if node.get("_fallback_title"):
+            title = redact_text(f"{project} session")
         public_nodes.append(
             {
                 "id": node["id"],
                 "agent": node["agent"],
-                "title": node["title"],
+                "title": title,
                 "project": project,
                 "start": node["start"],
                 "end": node["end"],
