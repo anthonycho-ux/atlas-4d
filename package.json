@@ -1,0 +1,13 @@
+{
+  "name": "atlas-4d",
+  "version": "1.0.0",
+  "description": "Atlas 4D session graph visualization",
+  "scripts": {
+    "test": "python3 -m unittest"
+  },
+  "keywords": [],
+  "type": "module",
+  "dependencies": {
+    "three": "^0.187.0"
+  }
+}

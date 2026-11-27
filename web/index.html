@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="color-scheme" content="dark">
+  <title>Atlas 4D</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #050711;
+      color: #ecf4ff;
+    }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #050711;
+    }
+    #scene {
+      position: fixed;
+      inset: 0;
+      touch-action: none;
+    }
+    canvas { display: block; }
+    #hud {
+      position: fixed;
+      top: max(10px, env(safe-area-inset-top));
+      left: max(12px, env(safe-area-inset-left));
+      z-index: 3;
+      max-width: min(430px, calc(100vw - 24px));
+      padding: 12px 14px;
+      border: 1px solid rgba(126, 208, 255, 0.26);
+      border-radius: 16px;
+      background: linear-gradient(135deg, rgba(8, 15, 34, 0.88), rgba(9, 18, 42, 0.68));
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+      backdrop-filter: blur(8px);
+      pointer-events: none;
+    }
+    #hud h1 {
+      margin: 0 0 5px;
+      font-size: 19px;
+      letter-spacing: 0.04em;
+      font-weight: 760;
+    }
+    #stats {
+      font-size: 12px;
+      line-height: 1.45;
+      color: #bcd7f5;
+      white-space: nowrap;
+    }
+    #legend {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 7px;
+      font-size: 11px;
+      color: #d8e8fb;
+    }
+    .swatch {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      margin-right: 4px;
+      box-shadow: 0 0 9px currentColor;
+    }
+    #details {
+      position: fixed;
+      top: max(10px, env(safe-area-inset-top));
+      right: max(12px, env(safe-area-inset-right));
+      z-index: 4;
+      width: min(360px, calc(100vw - 24px));
+      box-sizing: border-box;
+      padding: 13px 14px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      border-radius: 16px;
+      background: rgba(7, 12, 28, 0.91);
+      box-shadow: 0 10px 34px rgba(0, 0, 0, 0.45);
+      backdrop-filter: blur(9px);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    #details[hidden] { display: none; }
+    #details h2 {
+      margin: 0 24px 8px 0;
+      font-size: 15px;
+      line-height: 1.25;
+      color: #ffffff;
+      overflow-wrap: anywhere;
+    }
+    #details dl {
+      display: grid;
+      grid-template-columns: 74px 1fr;
+      gap: 4px 8px;
+      margin: 0;
+    }
+    #details dt { color: #86a8cb; }
+    #details dd { margin: 0; color: #edf6ff; overflow-wrap: anywhere; }
+    #close-details {
+      position: absolute;
+      top: 7px;
+      right: 9px;
+      border: 0;
+      background: transparent;
+      color: #aac5df;
+      font-size: 20px;
+      cursor: pointer;
+    }
+    #controls {
+      position: fixed;
+      left: max(12px, env(safe-area-inset-left));
+      right: max(12px, env(safe-area-inset-right));
+      bottom: max(12px, env(safe-area-inset-bottom));
+      z-index: 3;
+      display: grid;
+      grid-template-columns: auto minmax(90px, 1fr) auto auto;
+      align-items: center;
+      gap: 10px;
+      box-sizing: border-box;
+      padding: 12px;
+      border: 1px solid rgba(116, 191, 255, 0.28);
+      border-radius: 18px;
+      background: linear-gradient(135deg, rgba(7, 13, 30, 0.92), rgba(13, 25, 53, 0.82));
+      box-shadow: 0 10px 34px rgba(0, 0, 0, 0.46);
+      backdrop-filter: blur(9px);
+    }
+    #play, #speed {
+      min-height: 38px;
+      border: 1px solid rgba(147, 210, 255, 0.34);
+      border-radius: 11px;
+      background: rgba(21, 42, 79, 0.84);
+      color: #edf7ff;
+      font: inherit;
+      font-size: 13px;
+    }
+    #play {
+      min-width: 76px;
+      padding: 0 13px;
+      cursor: pointer;
+    }
+    #speed { padding: 0 8px; }
+    #scrub {
+      width: 100%;
+      min-height: 34px;
+      accent-color: #74d6ff;
+      cursor: pointer;
+      touch-action: pan-x;
+    }
+    #date-label {
+      min-width: 142px;
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+      color: #eef8ff;
+      font-size: 13px;
+      text-shadow: 0 0 12px rgba(116, 214, 255, 0.45);
+      white-space: nowrap;
+    }
+    #loading[hidden] { display: none; }
+    #loading {
+      position: fixed;
+      inset: 0;
+      z-index: 5;
+      display: grid;
+      place-items: center;
+      background: #050711;
+      color: #b9d6f0;
+      font-size: 14px;
+      letter-spacing: 0.03em;
+    }
+    @media (max-width: 700px) {
+      #hud { padding: 10px 11px; }
+      #hud h1 { font-size: 17px; }
+      #stats { font-size: 11px; white-space: normal; }
+      #legend { font-size: 10px; gap: 7px; }
+      #controls {
+        grid-template-columns: auto 1fr auto;
+        gap: 8px;
+        padding: 10px;
+      }
+      #speed { grid-column: 1 / 2; }
+      #date-label {
+        grid-column: 2 / 4;
+        min-width: 0;
+        text-align: right;
+        font-size: 12px;
+      }
+      #details {
+        top: auto;
+        bottom: calc(max(12px, env(safe-area-inset-bottom)) + 72px);
+      }
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.js",
+        "three/addons/": "./vendor/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="scene" aria-label="3D session map"></div>
+  <section id="hud" aria-live="polite">
+    <h1>Atlas 4D</h1>
+    <div id="stats">loading session graph…</div>
+    <div id="legend">
+      <span><i class="swatch" style="color:#39d98a;background:#39d98a"></i>hermes</span>
+      <span><i class="swatch" style="color:#67a8ff;background:#67a8ff"></i>devin</span>
+      <span><i class="swatch" style="color:#c783ff;background:#c783ff"></i>claude</span>
+      <span>height = log(size)</span>
+    </div>
+  </section>
+  <aside id="details" hidden>
+    <button id="close-details" aria-label="Close details">×</button>
+    <h2 id="detail-title"></h2>
+    <dl>
+      <dt>agent</dt><dd id="detail-agent"></dd>
+      <dt>project</dt><dd id="detail-project"></dd>
+      <dt>start</dt><dd id="detail-start"></dd>
+      <dt>end</dt><dd id="detail-end"></dd>
+      <dt>size</dt><dd id="detail-size"></dd>
+      <dt>source</dt><dd id="detail-source"></dd>
+    </dl>
+  </aside>
+  <nav id="controls" aria-label="Time controls">
+    <button id="play" type="button">Play</button>
+    <input id="scrub" type="range" aria-label="Time scrubber">
+    <select id="speed" aria-label="Playback speed">
+      <option value="1">1 day/s</option>
+      <option value="7" selected>7 days/s</option>
+      <option value="30">30 days/s</option>
+      <option value="90">90 days/s</option>
+    </select>
+    <div id="date-label">—</div>
+  </nav>
+  <div id="loading">loading Atlas 4D…</div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
