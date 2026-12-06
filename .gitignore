@@ -5,3 +5,9 @@ out/test*.png
 out/chromium-*.log
 out/verify/
 out/.tmp/
+web/local-graph.json
+out/syntheses/
+.claude/
+.letta/
+out/worldlabs/
+web/open-threads-graph.json
