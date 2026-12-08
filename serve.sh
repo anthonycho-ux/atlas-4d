@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-exec python3 -m http.server 8814 --bind 127.0.0.1 --directory web
+exec python3 wisdom_server.py --port 8814

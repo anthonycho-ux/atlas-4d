@@ -36,7 +36,7 @@ from extract import (
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "web" / "local-graph.json"
-ASIDE_EXTRACTED_DIR = Path("/home/acho/Projects/agent-mindmap/extract/out/aside")
+ASIDE_EXTRACTED_DIR = Path.home() / "Projects" / "agent-mindmap" / "extract" / "out" / "aside"
 
 TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,30}")
 WHITESPACE_RE = re.compile(r"\s+")

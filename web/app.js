@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import CameraControls from './vendor/camera-controls.module.js';
+import { SessionHighlight } from './session-highlight.js';
 
 CameraControls.install({ THREE });
 
@@ -222,18 +223,25 @@ async function copyText(text) {
   return ok;
 }
 
-async function boot() {
+// Engine seam: the unified studio boots GPS against a shared graph and drives
+// it through the returned handle — { setActive, focus, reset, setAgents,
+// setLayout, toggleSkin }. With `deferred` the scene is built but nothing
+// renders or schedules frames until setActive(true).
+export async function bootGps({ graph: providedGraph, container: providedContainer = null, onSelect = null, onContext = null, deferred = false } = {}) {
   const params = new URLSearchParams(window.location.search);
   const localMode = params.get('mode') === 'local';
-  const graphUrl = localMode ? './local-graph.json' : './graph.json';
-  const response = await fetch(graphUrl, { cache: 'no-store' });
-  if (!response.ok) {
-    if (localMode && response.status === 404) {
-      throw new Error('local-graph.json not found — run: python3 extract_local.py');
+  let graph = providedGraph;
+  if (!graph) {
+    const graphUrl = localMode ? './local-graph.json' : './graph.json';
+    const response = await fetch(graphUrl, { cache: 'no-store' });
+    if (!response.ok) {
+      if (localMode && response.status === 404) {
+        throw new Error('local-graph.json not found — run: python3 extract_local.py');
+      }
+      throw new Error(`${localMode ? 'local-graph.json' : 'graph.json'} HTTP ${response.status}`);
     }
-    throw new Error(`${localMode ? 'local-graph.json' : 'graph.json'} HTTP ${response.status}`);
+    graph = await response.json();
   }
-  const graph = await response.json();
   const nodes = graph.nodes;
   const edges = graph.edges;
   const clusters = localMode && Array.isArray(graph.clusters) ? graph.clusters : [];
@@ -255,14 +263,16 @@ async function boot() {
   }
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color('#050711');
-  scene.fog = new THREE.FogExp2('#050711', localMode ? 0.0035 : 0.006);
+  const bgHex = localMode ? '#07080d' : '#050711';
+  scene.background = new THREE.Color(bgHex);
+  scene.fog = new THREE.FogExp2(bgHex, localMode ? 0.0035 : 0.006);
 
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  container.appendChild(renderer.domElement);
+  const mount = providedContainer || container;
+  mount.appendChild(renderer.domElement);
 
   const CRASH_FLAG_KEY = 'atlas4d.glCrash';
   let contextLossGuardInstalled = false;
@@ -359,6 +369,10 @@ async function boot() {
   const keyLight = new THREE.DirectionalLight('#ffffff', 2.2);
   keyLight.position.set(35, 70, 20);
   scene.add(keyLight);
+
+  // Citation tether/halos exist only inside the studio (local + deferred);
+  // the public boot path keeps zero extra objects in the scene.
+  const sessionHighlight = (localMode && deferred) ? new SessionHighlight(scene) : null;
 
   // Reference rings & radial project guides grouped so Semantic/Ideas modes can hide them.
   const ringGuidesGroup = new THREE.Group();
@@ -820,6 +834,15 @@ async function boot() {
   let searchClusterSet = null;
   let isolatedClusterIndex = null;
   let inspectedClusterIndex = null;
+  let enabledAgentSet = null;   // null = all agents visible (studio agent chips)
+  let silentSelect = false;    // programmatic focus must not re-emit selection
+
+  function emitSelect(selection) {
+    if (onSelect && !silentSelect) onSelect(selection);
+  }
+  function agentEnabled(agent) {
+    return !enabledAgentSet || enabledAgentSet.has(agent);
+  }
   let selectedTarget = null; // { kind: 'node'|'cluster', index }
   let sceneVisualsReady = false;
   let layoutAnim = null;     // { from: Float32Array, to: Float32Array, startMs, durationMs }
@@ -900,13 +923,31 @@ async function boot() {
       : null;
     const hasFilter = Boolean(searchNodeSet || isolatedClusterIndex !== null);
 
+    // Citation state: only ids that resolve to a visible node participate.
+    // The visibility mask/time + agent gate stays authoritative.
+    let citedSet = null;
+    const citedOrder = [];
+    if (sessionHighlight && sessionHighlight.ids.size) {
+      const resolved = new Set();
+      for (const id of sessionHighlight.ids) {
+        const idx = nodeIndex.get(id);
+        if (idx === undefined) continue;
+        const n = nodes[idx];
+        if (n.start <= currentTime && agentEnabled(n.agent)) {
+          resolved.add(idx);
+          citedOrder.push(idx);
+        }
+      }
+      if (resolved.size) citedSet = resolved;
+    }
+
     visibleCount = 0;
     activeCount = 0;
     liveVisibleCount = 0;
 
     for (let i = 0; i < nodes.length; i += 1) {
       const node = nodes[i];
-      const isVisible = node.start <= currentTime;
+      const isVisible = node.start <= currentTime && agentEnabled(node.agent);
       const isActive = isVisible && node.end >= currentTime;
       visibleNodesMask[i] = isVisible ? 1 : 0;
       if (isVisible) {
@@ -918,12 +959,14 @@ async function boot() {
       const matchesFilter = !hasFilter
         || (searchNodeSet && searchNodeSet.has(i))
         || (isolatedNumId !== null && node.cluster_id === isolatedNumId);
+      const isCited = citedSet !== null && citedSet.has(i);
 
       position.set(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
       let nodeScale = isVisible ? (isActive ? 1.65 : 0.78) : 0.0001;
       if (isVisible && hasFilter) {
         nodeScale = matchesFilter ? Math.max(nodeScale, 1.35) * 1.15 : nodeScale * 0.55;
       }
+      if (isVisible && isCited) nodeScale = Math.max(nodeScale, 1.35) * 1.15;
       scale.setScalar(nodeScale);
       matrix.compose(position, quaternion, scale);
       nodeMesh.setMatrixAt(i, matrix);
@@ -936,6 +979,13 @@ async function boot() {
       } else if (isActive || (hasFilter && matchesFilter)) {
         color.lerp(white, isActive ? 0.52 : 0.35);
       } else {
+        color.multiplyScalar(0.62);
+      }
+      // Citation pass runs after the normal filter branch so highlighted
+      // nodes reset from base and nothing else can brighten into the set.
+      if (isCited) {
+        color.copy(baseColors[i]).lerp(sessionHighlight.accent, 0.55).multiplyScalar(1.15);
+      } else if (isVisible && citedSet !== null) {
         color.multiplyScalar(0.62);
       }
       nodeMesh.setColorAt(i, color);
@@ -1009,7 +1059,9 @@ async function boot() {
       const clusterHasFilter = Boolean(searchClusterSet || isolatedClusterIndex !== null);
       for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
         const cluster = clusters[cIdx];
-        const cVis = cluster.start <= currentTime;
+        const cVis = cluster.start <= currentTime
+          && (!enabledAgentSet
+            || Object.keys(cluster.agents || {}).some((a) => enabledAgentSet.has(a)));
         visibleClustersMask[cIdx] = cVis ? 1 : 0;
         if (cVis) visibleClusterCount += 1;
 
@@ -1106,6 +1158,16 @@ async function boot() {
       }
     }
 
+    // Tether endpoints track the live `positions` buffer every refresh so
+    // layout morphs keep the cited constellation stitched correctly.
+    if (sessionHighlight) {
+      const tether = [];
+      for (const idx of citedOrder) {
+        tether.push(new THREE.Vector3(positions[idx * 3], positions[idx * 3 + 1], positions[idx * 3 + 2]));
+      }
+      sessionHighlight.update(tether);
+    }
+
     updatePodHaloVisibility();
     updateLocalStatsText();
     sceneVisualsReady = true;
@@ -1163,6 +1225,17 @@ async function boot() {
     const endPos = targetVec.clone().add(offset);
     if (endPos.y < targetVec.y + 4) endPos.y = targetVec.y + 8;
 
+    // Studio/deferred engine: camera-controls owns the camera. Drive it
+    // through setLookAt so update() cannot overwrite a manual position write.
+    if (deferred) {
+      navControls.setLookAt(endPos.x, endPos.y, endPos.z, targetVec.x, targetVec.y, targetVec.z, !staticMode);
+      if (staticMode && engineActive) {
+        controls.update();
+        renderer.render(scene, camera);
+      }
+      return;
+    }
+
     if (staticMode) {
       controls.target.copy(targetVec);
       camera.position.copy(endPos);
@@ -1185,10 +1258,15 @@ async function boot() {
   function flyToNode(nodeIdx) {
     if (nodeIdx < 0 || nodeIdx >= nodes.length) return;
     if (layoutMode === 'ideas') setLayoutMode('semantic');
+    // When a flight changes layout, aim at the *final* (semantic) position —
+    // `positions` still holds stale ring coords while the layout anim eases.
+    const src = (localMode && layoutMode === 'semantic' && semanticPositions)
+      ? semanticPositions
+      : positions;
     const target = new THREE.Vector3(
-      positions[nodeIdx * 3],
-      positions[nodeIdx * 3 + 1],
-      positions[nodeIdx * 3 + 2]
+      src[nodeIdx * 3],
+      src[nodeIdx * 3 + 1],
+      src[nodeIdx * 3 + 2]
     );
     flyTo(target, 20);
   }
@@ -1224,6 +1302,7 @@ async function boot() {
       };
       refreshSceneVisuals();
     }
+    if (onContext) onContext({ layout: layoutMode, skin: skinLifecycleStatus.state });
   }
 
   function createSessionRowCard(nodeIdx, badgeText = '', allowCopy = false) {
@@ -1337,6 +1416,7 @@ async function boot() {
     isolateClusterBtn.classList.toggle('active', isIso);
 
     details.hidden = false;
+    emitSelect({ kind: 'cluster', id: String(cluster.id) });
   }
 
   function inspectNode(nodeIdx) {
@@ -1429,6 +1509,7 @@ async function boot() {
     isolateClusterBtn.hidden = true;
     detailActionsEl.hidden = false;
     details.hidden = false;
+    emitSelect({ kind: 'session', id: String(node.id) });
   }
 
   function runSearch(query) {
@@ -1564,6 +1645,7 @@ async function boot() {
       btn.addEventListener('click', () => setLayoutMode(btn.dataset.layout));
     }
 
+    if (!deferred) {
     searchInputEl.addEventListener('input', () => runSearch(searchInputEl.value));
     searchInputEl.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') {
@@ -1611,6 +1693,7 @@ async function boot() {
         }
       }
     });
+    } // !deferred — studio owns '/' + search chrome
 
     copyResumeBtn.addEventListener('click', async () => {
       if (!selectedTarget || selectedTarget.kind !== 'node') return;
@@ -1717,6 +1800,7 @@ async function boot() {
     }
     if (sceneVisualsReady) updateLocalStatsText();
     syncLocalState();
+    if (onContext) onContext({ layout: layoutMode, skin: skinLifecycleStatus.state });
   }
 
   function disableSkin(reason = 'user-toggled-off') {
@@ -1775,12 +1859,17 @@ async function boot() {
           return 'ready';
         };
         if (staticMode) {
-          await Promise.resolve(skinFrameHook(camera));
-          if (myGen !== skinGeneration) {
-            if (handle && typeof handle.dispose === 'function') handle.dispose();
-            return 'disabled';
+          // In a deferred engine that is not active yet, skip the initial
+          // sort+render entirely; setActive runs the frame hook once when the
+          // engine first becomes active.
+          if (!deferred || engineActive) {
+            await Promise.resolve(skinFrameHook(camera));
+            if (myGen !== skinGeneration) {
+              if (handle && typeof handle.dispose === 'function') handle.dispose();
+              return 'disabled';
+            }
+            renderer.render(scene, camera);
           }
-          renderer.render(scene, camera);
           return markReady();
         }
         return markReady();
@@ -1939,7 +2028,8 @@ async function boot() {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
-    if (skinResizeHook) {
+    // Never spend background skin work on frames for an inactive engine.
+    if (skinResizeHook && engineActive) {
       try {
         skinResizeHook();
       } catch (error) {
@@ -1953,14 +2043,21 @@ async function boot() {
   updateTime(currentTime);
   setPlaying(playing);
   controls.update();
-  renderer.render(scene, camera);
+  let engineActive = false;
+  let rafId = 0;
+  let lastFrame = performance.now();
+  let firstFrame = true;
+
+  if (!deferred) {
+    renderer.render(scene, camera);
+  }
   loading.hidden = true;
   document.body.dataset.ready = '1';
 
-  let lastFrame = performance.now();
-  let firstFrame = true;
   function animate(now) {
-    if (!staticMode) requestAnimationFrame(animate);
+    rafId = 0;
+    if (!engineActive) return;
+    if (!staticMode) rafId = requestAnimationFrame(animate);
     const elapsed = Math.min(0.1, Math.max(0, (now - lastFrame) / 1000));
     lastFrame = now;
 
@@ -2027,14 +2124,182 @@ async function boot() {
       document.body.dataset.ready = '1';
     }
   }
-  requestAnimationFrame(animate);
+
+  function setActive(next) {
+    const value = Boolean(next);
+    if (value === engineActive) return;
+    engineActive = value;
+    navControls.enabled = value;
+    if (value) {
+      lastFrame = performance.now();
+      navClock.last = null;
+      // A skin that was enabled while inactive has never sorted for this
+      // camera: run its frame hook once now (deferred static path only).
+      if (staticMode && deferred && skinFrameHook && !skinCaptureInFlight) {
+        try {
+          const frameResult = skinFrameHook(camera);
+          if (frameResult && typeof frameResult.then === 'function') {
+            frameResult.then(() => {
+              if (engineActive) renderer.render(scene, camera);
+            }).catch(() => {});
+          }
+        } catch { /* skin frame failure is non-fatal */ }
+      }
+      if (staticMode || deferred) {
+        renderer.render(scene, camera);
+      }
+      if (!staticMode && !rafId) rafId = requestAnimationFrame(animate);
+    } else if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  }
+
+  function resolveClusterIndex(id) {
+    const key = String(id);
+    const numId = Number(key.replace(/^idea:/, ''));
+    let cIdx = clusterById.get(key);
+    if (cIdx === undefined && Number.isFinite(numId)) cIdx = clusterByNumId.get(numId);
+    if (cIdx === undefined && !key.startsWith('idea:')) cIdx = clusterById.get(`idea:${key}`);
+    return cIdx;
+  }
+
+  class GpsViewport {
+    setActive(next) {
+      setActive(next);
+    }
+
+    focus(selection) {
+      if (!selection) return;
+      silentSelect = true;
+      try {
+        if (selection.kind === 'session') {
+          const nodeIdx = nodeIndex.get(selection.id) ?? nodeIndex.get(String(selection.id));
+          if (nodeIdx === undefined) return;
+          // Focus moves the timeline when the session starts after current time.
+          if (nodes[nodeIdx].start > currentTime) updateTime(nodes[nodeIdx].start);
+          inspectNode(nodeIdx);
+          flyToNode(nodeIdx);
+        } else {
+          const cIdx = resolveClusterIndex(selection.id);
+          if (cIdx === undefined) return;
+          inspectCluster(cIdx);
+          flyToCluster(cIdx);
+        }
+      } finally {
+        silentSelect = false;
+      }
+      if (engineActive && staticMode) renderer.render(scene, camera);
+    }
+
+    reset() {
+      setTourActive(false);
+      flyTransition = null;
+      const home = localMode ? new THREE.Vector3(0, 28, 66) : new THREE.Vector3(54, 43, 54);
+      controls.target.set(0, localMode ? 13 : 9, 0);
+      navControls.setLookAt(home.x, home.y, home.z, 0, localMode ? 13 : 9, 0, !staticMode && engineActive);
+      if (staticMode && engineActive) {
+        controls.update();
+        renderer.render(scene, camera);
+      }
+    }
+
+    setAgents(enabledAgents) {
+      enabledAgentSet = enabledAgents ? new Set(enabledAgents) : null;
+      refreshSceneVisuals();
+      if (engineActive && staticMode) renderer.render(scene, camera);
+    }
+
+    setLayout(mode) {
+      setLayoutMode(mode);
+    }
+
+    toggleSkin() {
+      return toggleSkin();
+    }
+
+    highlightSessions(ids, accentHex) {
+      if (sessionHighlight) sessionHighlight.set(ids, accentHex);
+      refreshSceneVisuals();
+      if (engineActive && staticMode) renderer.render(scene, camera);
+    }
+
+    clearHighlights() {
+      if (!sessionHighlight || !sessionHighlight.ids.size) return;
+      sessionHighlight.clear();
+      refreshSceneVisuals();
+      if (engineActive && staticMode) renderer.render(scene, camera);
+    }
+
+    flyToSession(id) {
+      const nodeIdx = nodeIndex.get(id) ?? nodeIndex.get(String(id));
+      if (nodeIdx === undefined) return;
+      // Glide to the cited session without emitting a selection — the shelf
+      // reading pane and current generation stay open.
+      if (nodes[nodeIdx].start > currentTime) updateTime(nodes[nodeIdx].start);
+      flyToNode(nodeIdx);
+    }
+
+    setPerspective(mode, selection) {
+      if (mode !== 'inside') {
+        this.reset();
+        return;
+      }
+      if (tourActive) setTourActive(false);
+      flyTransition = null;
+      let anchor = null;
+      if (selection) {
+        if (selection.kind === 'session') {
+          const nodeIdx = nodeIndex.get(selection.id) ?? nodeIndex.get(String(selection.id));
+          if (nodeIdx !== undefined) {
+            const src = (localMode && layoutMode === 'semantic' && semanticPositions)
+              ? semanticPositions
+              : positions;
+            anchor = new THREE.Vector3(src[nodeIdx * 3], src[nodeIdx * 3 + 1], src[nodeIdx * 3 + 2]);
+          }
+        } else {
+          const cIdx = resolveClusterIndex(selection.id);
+          if (cIdx !== undefined && clusters[cIdx]) {
+            anchor = new THREE.Vector3(clusters[cIdx].x, clusters[cIdx].y, clusters[cIdx].z);
+          }
+        }
+      }
+      if (!anchor) anchor = new THREE.Vector3(0, localMode ? 13 : 9, 0);
+      // Step inside: eye-level offset ~10 units out from the anchor along the
+      // current azimuth, gaze carried through the anchor toward the field.
+      const away = new THREE.Vector3().subVectors(camera.position, anchor);
+      away.y = 0;
+      if (away.lengthSq() < 0.01) away.set(1, 0, 1);
+      away.normalize();
+      const eye = anchor.clone().addScaledVector(away, 10);
+      eye.y = anchor.y + 1.4;
+      const gaze = anchor.clone().addScaledVector(away, -6);
+      gaze.y = anchor.y + 0.8;
+      navControls.setLookAt(eye.x, eye.y, eye.z, gaze.x, gaze.y, gaze.z, !staticMode);
+      if (staticMode && engineActive) {
+        controls.update();
+        renderer.render(scene, camera);
+      }
+    }
+  }
+
+  const engine = new GpsViewport();
+
+  engineActive = false;
+  navControls.enabled = false;
+  setActive(!deferred);
+  return engine;
 }
 
-boot().catch((error) => {
-  // If boot dies before the skin decision completes, do not leave the
-  // verification promise hanging; the skin never became active in this page.
-  settleAtlasSkinReady('disabled');
-  loading.textContent = `Atlas 4D failed to load: ${error.message}`;
-  document.body.dataset.error = error.message;
-  console.error(error);
-});
+// Public Atlas 4D auto-boot: only outside the unified local studio. In
+// `?mode=local` the studio imports bootGps and activates it on demand.
+if (new URLSearchParams(location.search).get('mode') !== 'local') {
+  bootGps().catch((error) => {
+    // If boot dies before the skin decision completes, do not leave the
+    // verification promise hanging; the skin never became active in this page.
+    settleAtlasSkinReady('disabled');
+    loading.textContent = `Atlas 4D failed to load: ${error.message}`;
+    document.body.dataset.error = error.message;
+    console.error(error);
+  });
+}

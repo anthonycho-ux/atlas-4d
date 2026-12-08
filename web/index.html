@@ -5,6 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <meta name="color-scheme" content="dark">
   <title>Atlas 4D</title>
+  <script>
+    // Local studio mode: mark the document before first paint so the public
+    // chrome never flashes, and pull in the scoped studio stylesheet.
+    if (new URLSearchParams(location.search).get('mode') === 'local') {
+      document.documentElement.classList.add('studio-mode');
+      const studioCss = document.createElement('link');
+      studioCss.rel = 'stylesheet';
+      studioCss.href = './studio.css';
+      document.head.appendChild(studioCss);
+    }
+  </script>
   <style>
     :root {
       color-scheme: dark;
@@ -654,6 +665,122 @@
     <div id="date-label">—</div>
   </nav>
   <div id="loading">loading Atlas 4D…</div>
-  <script type="module" src="./app.js"></script>
+  <template id="studio-template">
+    <div id="studio-root">
+      <div id="engine-gps" class="engine-host" hidden></div>
+      <div id="engine-strata" class="engine-host" hidden></div>
+
+      <header id="studio-brand" class="studio-glass">
+        <span class="brand-name">Atlas 4D</span>
+        <button id="rail-toggle" type="button" aria-expanded="false" aria-controls="studio-rail">Layers</button>
+      </header>
+
+      <div id="studio-switchboard" class="studio-glass">
+        <div class="seg" role="tablist" aria-label="Studio view">
+          <button class="seg-btn" type="button" role="tab" data-view="strata" aria-selected="true">Strata</button>
+          <button class="seg-btn" type="button" role="tab" data-view="gps" aria-selected="false">Semantic GPS</button>
+        </div>
+        <div id="studio-context" aria-live="polite"></div>
+      </div>
+
+      <aside id="studio-rail" class="studio-glass" hidden aria-label="Layers and shelves">
+        <div class="rail-tabs" role="tablist" aria-label="Rail section">
+          <button class="rail-tab active" type="button" role="tab" data-rail="layers" aria-selected="true">Layers</button>
+          <button class="rail-tab" type="button" role="tab" data-rail="shelves" aria-selected="false">Shelves</button>
+        </div>
+        <div id="rail-layers" class="rail-pane" role="tabpanel"></div>
+        <div id="rail-shelves" class="rail-pane" role="tabpanel" hidden></div>
+      </aside>
+
+      <div id="studio-command" class="studio-glass">
+        <div class="cmd-row">
+          <input id="studio-search" type="search" role="combobox" aria-expanded="false"
+                 aria-controls="studio-results" aria-autocomplete="list"
+                 placeholder="Search sessions, ideas… (/)" autocomplete="off" spellcheck="false">
+          <button id="cmd-wisdom" class="cmd-chip" type="button">Wisdom</button>
+          <button id="cmd-reset" class="cmd-chip" type="button">Reset view</button>
+          <button id="cmd-perspective" class="cmd-chip" type="button" aria-pressed="false" disabled>Step inside</button>
+          <button id="cmd-timeline" class="cmd-chip" type="button" aria-expanded="false" aria-controls="studio-timeline" hidden>Timeline</button>
+        </div>
+        <div id="studio-results" role="listbox" aria-label="Search results" hidden></div>
+        <div id="studio-hint">Scroll zoom · Drag orbit · Double-click fly-to</div>
+      </div>
+
+      <div id="studio-timeline" class="studio-glass" hidden></div>
+
+      <aside id="studio-dock" class="studio-glass" hidden aria-label="Studio panel">
+        <div class="dock-tabs" role="tablist" aria-label="Panel section">
+          <button class="dock-tab active" type="button" role="tab" data-dock="details" aria-selected="true">Details</button>
+          <button class="dock-tab" type="button" role="tab" data-dock="wisdom" aria-selected="false">Wisdom</button>
+          <button id="dock-close" type="button" aria-label="Close panel">×</button>
+        </div>
+        <div id="dock-details" class="dock-pane" role="tabpanel"></div>
+        <div id="dock-wisdom" class="dock-pane" role="tabpanel" hidden>
+          <section id="wisdom-drawer" aria-labelledby="wisdom-heading">
+            <div class="wisdom-head">
+              <div>
+                <h2 id="wisdom-heading">Wisdom Library</h2>
+                <div id="wisdom-selection" class="wisdom-sub">select a session or idea spire</div>
+              </div>
+            </div>
+            <div id="wisdom-error" role="alert" hidden></div>
+            <div id="wisdom-status" aria-live="polite">Ready.</div>
+
+            <div id="wisdom-main">
+              <section class="wisdom-section" aria-label="Curated memory blocks">
+                <div class="wisdom-section-head">
+                  <h3>Memory blocks</h3>
+                  <button id="wisdom-curate" class="studio-btn" type="button">Curate slice</button>
+                </div>
+                <p id="wisdom-active-count" role="status" class="wisdom-active-count" hidden></p>
+                <div id="wisdom-blocks" class="wisdom-blocks"><div class="search-empty">Not curated yet.</div></div>
+              </section>
+
+              <section class="wisdom-section" aria-label="Persona lenses">
+                <h3>Personas</h3>
+                <div id="wisdom-auto-personas" class="persona-list"><div class="search-empty">Auto-matched personas appear after curation.</div></div>
+                <select id="wisdom-persona" aria-label="Choose any persona lens">
+                  <option value="">loading personas…</option>
+                </select>
+              </section>
+
+              <section class="wisdom-section" aria-label="Rotate persona lens">
+                <div class="wisdom-section-head">
+                  <h3>Rotate lens</h3>
+                  <div class="mode-toggle" role="group" aria-label="Output mode">
+                    <button id="wisdom-mode-breakthrough" class="active" type="button" data-mode="breakthrough" aria-pressed="true">Breakthrough</button>
+                    <button id="wisdom-mode-story" type="button" data-mode="story" aria-pressed="false">Story</button>
+                  </div>
+                </div>
+                <button id="wisdom-reframe" class="studio-btn" type="button">Rotate selected lens</button>
+                <div id="wisdom-output" class="wisdom-output" aria-label="Cited Wisdom Library output"></div>
+              </section>
+
+              <section class="wisdom-section" aria-label="Save output">
+                <button id="wisdom-save" class="studio-btn" type="button" disabled>Save to shelf</button>
+                <div id="wisdom-save-status" aria-live="polite"></div>
+              </section>
+            </div>
+
+            <div id="wisdom-shelf-view" hidden>
+              <div class="wisdom-section-head">
+                <button id="wisdom-shelf-back" class="studio-btn" type="button">← Back</button>
+                <h3 id="wisdom-shelf-title" class="wisdom-shelf-title"></h3>
+              </div>
+              <div id="wisdom-shelf-content" class="wisdom-output"></div>
+            </div>
+          </section>
+        </div>
+      </aside>
+    </div>
+  </template>
+  <script type="module">
+    if (new URLSearchParams(location.search).get('mode') === 'local') {
+      document.body.classList.add('studio-mode');
+      import('./studio.js');
+    } else {
+      import('./app.js');
+    }
+  </script>
 </body>
 </html>

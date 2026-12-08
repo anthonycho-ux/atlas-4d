@@ -8,6 +8,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { SessionHighlight } from './session-highlight.js';
 
 CameraControls.install({ THREE });
 
@@ -81,10 +82,16 @@ function rockTexture(hex, seed) {
   return tex;
 }
 
-async function boot() {
-  const res = await fetch('./local-graph.json', { cache: 'no-store' });
-  if (!res.ok) throw new Error('local-graph.json not found — run: python3 extract_local.py');
-  const graph = await res.json();
+// Engine seam: the unified studio boots Strata against a shared graph and a
+// caller-owned container, and drives it through the returned handle.
+//   { setActive, focus, reset, setAgents, bands, focusBand }
+export async function bootStrata({ graph: providedGraph, container: providedContainer, active = true, onSelect = null, onDepth = null } = {}) {
+  let graph = providedGraph;
+  if (!graph) {
+    const res = await fetch('./local-graph.json', { cache: 'no-store' });
+    if (!res.ok) throw new Error('local-graph.json not found — run: python3 extract_local.py');
+    graph = await res.json();
+  }
   const nodes = graph.nodes;
   const clusters = graph.clusters || [];
   const now = graph.generated_at || Math.max(...nodes.map((n) => n.end));
@@ -110,7 +117,7 @@ async function boot() {
   function ageFactor(i) { return 1 - (i / (BANDS.length - 1)) * 0.72; }
 
   // ---- renderer / scene ---------------------------------------------------
-  const container = document.getElementById('scene');
+  const container = providedContainer || document.getElementById('scene');
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
   renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
   renderer.setSize(innerWidth, innerHeight);
@@ -119,8 +126,8 @@ async function boot() {
   container.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color('#05060c');
-  scene.fog = new THREE.FogExp2('#05060c', 0.0055);
+  scene.background = new THREE.Color('#07080d');
+  scene.fog = new THREE.FogExp2('#07080d', 0.0055);
 
   const camera = new THREE.PerspectiveCamera(48, innerWidth / innerHeight, 0.1, 800);
   camera.position.set(Math.sin(CAM_THETA) * 92, 66, Math.cos(CAM_THETA) * 92);
@@ -150,9 +157,11 @@ async function boot() {
   // crater is the dominant navigation axis. We expose a helper and keep the
   // boundary tight to the vault.
   controls.boundaryEnclosesCamera = true;
+  // X/Z reaches past the survey orbit (r=92) so the survey framing is the
+  // designed one instead of a boundary-clamped fallback.
   controls.setBoundary(new THREE.Box3(
-    new THREE.Vector3(-R - 4, FLOOR_Y + 1.5, -R - 4),
-    new THREE.Vector3(R + 4, SURFACE_Y + DOME_H + 4, R + 4)
+    new THREE.Vector3(-96, FLOOR_Y + 1.5, -96),
+    new THREE.Vector3(96, SURFACE_Y + DOME_H + 4, 96)
   ));
 
   // starting survey view: orbiting the whole crater from above-surface
@@ -162,32 +171,25 @@ async function boot() {
     false
   );
 
-  const crosshair = document.getElementById('crosshair');
-  const fpsHint = document.getElementById('fps-hint');
-  const depthReadout = document.getElementById('depth-readout');
-  if (crosshair) crosshair.style.display = 'none';
-  if (fpsHint) fpsHint.textContent = 'scroll dive/climb · drag orbit · double-click fly-to';
-  if (fpsHint) fpsHint.style.display = '';
+  // The studio reports depth through the onDepth callback; the legacy
+  // crosshair/fps-hint/depth-readout DOM no longer exists (strata.html is a
+  // redirect shim).
 
   function depthBandIndex(y) {
     for (let i = 0; i < BANDS.length; i += 1) if (y <= BANDS[i].top && y > BANDS[i].bottom) return i;
     if (y > SURFACE_Y) return -1;
     return BANDS.length - 1;
   }
+  let lastDepthIndex = -2;
   function updateDepthReadout() {
-    if (!depthReadout) return;
     const y = camera.position.y;
-    if (y > SURFACE_Y + 0.5) {
-      depthReadout.innerHTML = `<b>THE PRESENT</b> <span class="spd">survey</span>`;
-      depthReadout.style.borderColor = 'rgba(255,210,122,0.95)';
-      depthReadout.style.color = '#ffe9b0';
-      return;
+    const i = y > SURFACE_Y + 0.5 ? -1 : depthBandIndex(y);
+    if (i !== lastDepthIndex) {
+      lastDepthIndex = i;
+      if (onDepth) {
+        onDepth({ index: i, label: i === -1 ? 'the present' : BANDS[i].label });
+      }
     }
-    const i = depthBandIndex(y);
-    const b = BANDS[i];
-    depthReadout.innerHTML = `<b style="color:${b.hex}">${b.label}</b> · T−${(SURFACE_Y - y).toFixed(1)}`;
-    depthReadout.style.borderColor = b.hex;
-    depthReadout.style.color = '#f0e4c8';
   }
 
   // fly-to helper: smooth cinematic transition to look at a point
@@ -208,7 +210,7 @@ async function boot() {
   // both dim with age. Built as one instanced shader mesh for all sessions.
 
   scene.add(new THREE.AmbientLight('#8a7a66', 0.55));
-  const riverLight = new THREE.PointLight('#ffb84d', 2400, 140, 1.6);
+  const riverLight = new THREE.PointLight('#ffb84d', 1050, 140, 1.6);
   riverLight.position.set(0, SURFACE_Y + 8, 0);
   scene.add(riverLight);
   const rim = new THREE.DirectionalLight('#7f9cff', 0.5);
@@ -227,7 +229,7 @@ async function boot() {
         map: rockTexture(b.hex, i),
         color: '#ffffff',
         emissive: color,
-        emissiveIntensity: 0.18 + glow * glow * 0.55,
+        emissiveIntensity: 0.14 + glow * glow * 0.34,
         roughness: 0.95,
         metalness: 0.0,
         side: THREE.DoubleSide
@@ -259,9 +261,9 @@ async function boot() {
     scene.add(plane);
 
     // Layer label on the cut face.
-    const lab = textSprite(b.label, `#${color.clone().lerp(new THREE.Color('#ffffff'), 0.35).getHexString()}`, 0.62 + glow * 0.25);
-    const th = thetaStart - 0.03;
-    lab.position.set(Math.sin(th) * (R + 6.5), b.top - b.h / 2, Math.cos(th) * (R + 6.5));
+    const lab = textSprite(b.label, `#${color.clone().lerp(new THREE.Color('#ffffff'), 0.35).getHexString()}`, 0.52 + glow * 0.2);
+    const th = thetaStart - 0.05;
+    lab.position.set(Math.sin(th) * (R - 3), b.top - b.h / 2, Math.cos(th) * (R - 3));
     scene.add(lab);
   });
 
@@ -297,9 +299,10 @@ async function boot() {
   // both dim with age. One InstancedMesh with a custom shader for all sessions.
   const k = 0.95;
   const pos = new Float32Array(nodes.length * 3);
+  const sessionTargets = new Map();
 
   const orbVertex = /* glsl */`
-    attribute vec3 instanceColor;
+    // instanceColor is injected into the prefix for InstancedMesh; do not redeclare.
     attribute float aLive;      // 1 = swirling live, 0 = dormant
     attribute float aSeed;
     varying vec3 vColor;
@@ -447,6 +450,12 @@ async function boot() {
     const y = yForTime(n.start) - (hash01(n.id, 7) * 0.25);
     pos[i * 3] = x; pos[i * 3 + 1] = y; pos[i * 3 + 2] = z;
     const size = 0.5 + Math.log1p(Math.max(0, n.size)) * 0.13;
+    sessionTargets.set(String(n.id), {
+      id: String(n.id),
+      node: n,
+      position: new THREE.Vector3(x, y, z),
+      size
+    });
     v.set(x, y, z); sc.setScalar(size); m.compose(v, q, sc);
     emberMesh.setMatrixAt(i, m);
 
@@ -469,12 +478,16 @@ async function boot() {
   emberMesh.instanceColor.needsUpdate = true;
   emberMesh.frustumCulled = false;
   scene.add(emberMesh);
+  // Baseline orb colors: citation highlighting restores from this buffer.
+  const baseOrbColors = emberMesh.instanceColor ? emberMesh.instanceColor.array.slice() : null;
+  const sessionHighlight = new SessionHighlight(scene);
 
   // ---- the river of now ---------------------------------------------------
   const river = new THREE.Mesh(
     new THREE.TorusGeometry(R - 1.2, 0.55, 12, 220),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffc65c').multiplyScalar(1.9), toneMapped: false })
+    new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffc65c'), toneMapped: false })
   );
+  river.material.color.setRGB(0.79, 0.40, 0.09);
   river.rotation.x = Math.PI / 2;
   river.position.y = SURFACE_Y + 0.4;
   scene.add(river);
@@ -487,7 +500,7 @@ async function boot() {
   const sparkGeo = new THREE.BufferGeometry();
   sparkGeo.setAttribute('position', new THREE.BufferAttribute(sparkPos, 3));
   const sparks = new THREE.Points(sparkGeo, new THREE.PointsMaterial({
-    color: new THREE.Color('#ffe7a8').multiplyScalar(2.2), size: 0.55, transparent: true, opacity: 0.95,
+    color: new THREE.Color('#ffe7a8').multiplyScalar(1.6), size: 0.55, transparent: true, opacity: 0.8,
     blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false
   }));
   scene.add(sparks);
@@ -516,19 +529,41 @@ async function boot() {
     color: '#ffdf8a', emissive: '#c08a2a', emissiveIntensity: 0.85,
     roughness: 0.18, metalness: 0.35, transparent: true, opacity: 0.62, flatShading: true
   });
+  const clusterTargets = new Map();
   clusters.forEach((c) => {
-    const id = Number(String(c.id).replace(/^idea:/, ''));
+    const clusterKey = String(c.id);
+    const id = Number(clusterKey.replace(/^idea:/, ''));
     const ts = (byCluster.get(id) || []).sort((a, b) => a - b);
-    if (ts.length < 3) return;
+    let x = (Number.isFinite(c.x) ? c.x : 0) * k;
+    let z = (Number.isFinite(c.z) ? c.z : 0) * k;
+    const r = Math.hypot(x, z); const maxR = R - 6;
+    if (r > maxR) { x *= maxR / r; z *= maxR / r; }
+    if (ts.length < 3) {
+      const y = yForTime(Number(c.end || c.start || now));
+      clusterTargets.set(clusterKey, {
+        cluster: c,
+        target: new THREE.Vector3(x, y, z),
+        height: 2.5,
+        count: Number(c.count || 0),
+        userData: null
+      });
+      return;
+    }
     const p10 = ts[Math.floor(ts.length * 0.1)];
     const p95 = ts[Math.min(ts.length - 1, Math.floor(ts.length * 0.95))];
     const yTop = yForTime(p95) + 2.2;
     const yBot = yForTime(p10);
     const h = Math.max(2.5, yTop - yBot);
-    let x = c.x * k; let z = c.z * k;
-    const r = Math.hypot(x, z); const maxR = R - 6;
-    if (r > maxR) { x *= maxR / r; z *= maxR / r; }
     const rad = 0.5 + Math.sqrt(ts.length) * 0.045;
+    const target = new THREE.Vector3(x, yBot + h + rad * 1.3, z);
+    const targetInfo = {
+      cluster: c,
+      target,
+      height: h + rad * 2.6,
+      count: ts.length,
+      userData: null
+    };
+    clusterTargets.set(clusterKey, targetInfo);
     const g = new THREE.Group();
     const shaft = new THREE.Mesh(new THREE.CylinderGeometry(rad * 0.82, rad, h, 6), crystalMat);
     shaft.position.y = yBot + h / 2;
@@ -541,7 +576,8 @@ async function boot() {
     core.position.y = yBot + h / 2;
     g.add(shaft, tip, core);
     g.position.set(x, 0, z);
-    g.userData = { cluster: c, count: ts.length, from: p10, to: p95 };
+    g.userData = { cluster: c, count: ts.length, from: p10, to: p95, target };
+    targetInfo.userData = g.userData;
     scene.add(g);
     spireMeshes.push(shaft, tip);
     shaft.userData = tip.userData = g.userData;
@@ -557,6 +593,7 @@ async function boot() {
     a.x += pos[i * 3]; a.z += pos[i * 3 + 2]; a.c += 1;
   });
   const threadPts = [];
+  const agentVisuals = new Map();
   Object.entries(agentCentroid).forEach(([agent, a], idx) => {
     const ang = Math.atan2(a.x / a.c, a.z / a.c) + idx * 0.35;
     const ax = Math.sin(ang) * 22; const az = Math.cos(ang) * 22;
@@ -582,6 +619,7 @@ async function boot() {
     const lab = textSprite(agent, hex, 0.7, 700);
     lab.position.set(ax, ay + 5, az);
     scene.add(lab);
+    agentVisuals.set(agent, [shell, coreBall, halo, lab]);
     let added = 0;
     nodes.forEach((n, i) => {
       if (n.agent !== agent || added >= 70 || bandIndex(n.start) !== 0) return;
@@ -639,23 +677,184 @@ async function boot() {
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
   // half-resolution bloom: visually near-identical for glow, ~4x cheaper blur
-  const bloom = new UnrealBloomPass(new THREE.Vector2(Math.floor(innerWidth / 2), Math.floor(innerHeight / 2)), 0.85, 0.55, 0.62);
+  const bloom = new UnrealBloomPass(new THREE.Vector2(Math.floor(innerWidth / 2), Math.floor(innerHeight / 2)), 0.32, 0.28, 0.88);
   composer.addPass(bloom);
   composer.addPass(new OutputPass());
 
-  // ---- HUD + picking ------------------------------------------------------
-  document.getElementById('total').textContent = nodes.length.toLocaleString();
-  const bandsEl = document.getElementById('bands');
-  BANDS.forEach((b) => {
-    const row = document.createElement('div');
-    row.className = 'band';
-    row.innerHTML = `<i style="color:${b.hex};background:${b.hex}"></i><span>${b.label}</span><span>${b.count}</span>`;
-    bandsEl.appendChild(row);
-  });
-  const info = document.getElementById('info');
-  document.getElementById('info-close').onclick = () => { info.hidden = true; };
+  // ---- picking ------------------------------------------------------------
+  // Selection flows through the onSelect callback; the unified studio renders
+  // all panel chrome. No standalone Strata HUD remains (strata.html redirects).
+  function showClusterInfo(d) {
+    if (onSelect) {
+      onSelect({
+        kind: 'cluster',
+        id: String(d.cluster.id),
+        label: String(d.cluster.label || d.cluster.id)
+      });
+    }
+  }
+
+  function showSessionInfo(n) {
+    if (onSelect) {
+      onSelect({
+        kind: 'session',
+        id: String(n.id),
+        label: String(n.title || n.id)
+      });
+    }
+  }
+
+  function flyCameraTo(target, distance = 10) {
+    const dir = new THREE.Vector3().subVectors(camera.position, target);
+    if (dir.lengthSq() < 0.0001) dir.set(1, 0.45, 1);
+    dir.normalize();
+    const dest = target.clone().addScaledVector(dir, distance);
+    controls.setLookAt(dest.x, dest.y, dest.z, target.x, target.y, target.z, !staticMode);
+    if (staticMode && engineActive) drawOnce();
+  }
+
+  function lookupClusterTarget(id) {
+    const key = String(id);
+    return clusterTargets.get(key)
+      || clusterTargets.get(key.startsWith('idea:') ? key.slice(5) : `idea:${key}`)
+      || null;
+  }
+
   const ray = new THREE.Raycaster();
   const ptr = new THREE.Vector2();
+  const liveOrbGroup = new THREE.Group();
+  liveOrbGroup.name = 'live-river-orbs';
+  scene.add(liveOrbGroup);
+  const liveOrbGeo = new THREE.SphereGeometry(1, 14, 10);
+  const liveHaloGeo = new THREE.TorusGeometry(1.45, 0.12, 8, 28);
+  const liveSessionTargets = new Map();
+  const liveOrbEntries = [];
+  const liveOrbPickMeshes = [];
+
+  function resolveSessionTarget(id) {
+    const sid = String(id);
+    return liveSessionTargets.get(sid) || sessionTargets.get(sid) || null;
+  }
+
+  function clearLiveOrbs() {
+    for (const entry of liveOrbEntries) {
+      entry.group.traverse((child) => {
+        if (child.material) child.material.dispose();
+      });
+      liveOrbGroup.remove(entry.group);
+    }
+    liveOrbEntries.length = 0;
+    liveOrbPickMeshes.length = 0;
+    liveSessionTargets.clear();
+  }
+
+  function updateLiveOrbs(deltaSessions) {
+    clearLiveOrbs();
+    const list = Array.isArray(deltaSessions) ? deltaSessions : [];
+    for (const raw of list) {
+      if (!raw || raw.id === undefined || raw.id === null) continue;
+      const sid = String(raw.id);
+      const isNew = !sessionTargets.has(sid);
+      const isLive = Boolean(raw.live);
+      if (!isNew && !isLive) continue;
+
+      const agent = String(raw.agent || 'hermes');
+      const hex = AGENT_HEX[agent] || '#f5b85c';
+      const th = hash01(sid, 11) * Math.PI * 2;
+      const rr = (R - 1.2) + (hash01(sid, 17) - 0.5) * 1.4;
+      const x = Math.sin(th) * rr;
+      const z = Math.cos(th) * rr;
+      const baseY = SURFACE_Y + 0.68 + hash01(sid, 19) * 0.65;
+      const orbSize = Math.min(1.05, 0.54 + Math.log1p(Math.max(1, Number(raw.size) || 1)) * 0.11);
+
+      const group = new THREE.Group();
+      group.position.set(x, baseY, z);
+
+      const coreColor = new THREE.Color(hex).lerp(new THREE.Color('#ffe7a8'), 0.28).multiplyScalar(1.45);
+      const core = new THREE.Mesh(
+        liveOrbGeo,
+        new THREE.MeshBasicMaterial({ color: coreColor, toneMapped: false })
+      );
+      core.scale.setScalar(orbSize * 0.68);
+
+      const shell = new THREE.Mesh(
+        liveOrbGeo,
+        new THREE.MeshStandardMaterial({
+          color: hex,
+          emissive: hex,
+          emissiveIntensity: isLive ? 1.1 : 0.75,
+          transparent: true,
+          opacity: 0.42,
+          roughness: 0.14,
+          metalness: 0.1
+        })
+      );
+      shell.scale.setScalar(orbSize);
+      shell.userData = { session: raw };
+
+      const haloColor = new THREE.Color(isLive ? '#6df0b0' : hex).multiplyScalar(1.3);
+      const halo = new THREE.Mesh(
+        liveHaloGeo,
+        new THREE.MeshBasicMaterial({
+          color: haloColor,
+          transparent: true,
+          opacity: isLive ? 0.85 : 0.52,
+          toneMapped: false
+        })
+      );
+      halo.rotation.x = Math.PI / 2;
+      halo.scale.setScalar(orbSize);
+
+      group.add(core, shell, halo);
+      liveOrbGroup.add(group);
+      liveOrbPickMeshes.push(shell);
+      liveSessionTargets.set(sid, {
+        id: sid,
+        node: raw,
+        position: new THREE.Vector3(x, baseY, z),
+        size: orbSize
+      });
+      liveOrbEntries.push({
+        group,
+        halo,
+        baseY,
+        baseScale: orbSize,
+        seed: hash01(sid, 23),
+        agent,
+        isLive
+      });
+    }
+    if (window.atlasStrata) {
+      window.atlasStrata.live = liveSessionTargets.size;
+    }
+    applyAgentFilter();
+    if (staticMode && engineActive) drawOnce();
+  }
+
+  function animateLiveOrbs(t) {
+    for (const entry of liveOrbEntries) {
+      if (!entry.group.visible) continue;
+      const phase = t * (entry.isLive ? 2.4 : 1.3) + entry.seed * 20;
+      entry.group.position.y = entry.baseY + Math.sin(phase) * (entry.isLive ? 0.18 : 0.08);
+      const haloPulse = 1 + Math.sin(phase * 1.2) * (entry.isLive ? 0.14 : 0.06);
+      entry.halo.scale.setScalar(entry.baseScale * haloPulse);
+    }
+  }
+
+  // Disabled-agent orbs are zero-scaled but can still produce hits; keep only
+  // the first instance whose agent is enabled.
+  function firstEnabledOrbHit() {
+    return ray.intersectObject(emberMesh, false).find(
+      (hit) => agentEnabled(nodes[hit.instanceId].agent)
+    ) || null;
+  }
+  function firstEnabledLiveHit() {
+    if (!liveOrbPickMeshes.length) return null;
+    return ray.intersectObjects(liveOrbPickMeshes, false).find(
+      (hit) => hit.object && hit.object.userData && hit.object.userData.session
+        && agentEnabled(hit.object.userData.session.agent)
+    ) || null;
+  }
   let down = null;
   renderer.domElement.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; });
   renderer.domElement.addEventListener('pointerup', (e) => {
@@ -663,27 +862,22 @@ async function boot() {
     down = null;
     ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
     ray.setFromCamera(ptr, camera);
+    const lHit = firstEnabledLiveHit();
     const sHit = ray.intersectObjects(spireMeshes, false)[0];
-    const eHit = ray.intersectObject(emberMesh, false)[0];
-    const fmt = (t) => new Date(t * 1000).toISOString().slice(0, 10);
-    if (sHit && (!eHit || sHit.distance < eHit.distance)) {
-      const d = sHit.object.userData;
-      document.getElementById('info-title').textContent = `◆ ${d.cluster.label}`;
-      document.getElementById('info-band').textContent = `${BANDS[bandIndex(d.from)].label} → ${BANDS[bandIndex(d.to)].label}`;
-      document.getElementById('info-agent').textContent = Object.entries(d.cluster.agents || {}).map(([a, c]) => `${a} ${c}`).join(' · ');
-      document.getElementById('info-project').textContent = `${d.count} sessions`;
-      document.getElementById('info-start').textContent = `${fmt(d.from)} → ${fmt(d.to)}`;
-      info.hidden = false;
-    } else if (eHit) {
-      const n = nodes[eHit.instanceId];
-      document.getElementById('info-title').textContent = n.title;
-      document.getElementById('info-band').textContent = BANDS[bandIndex(n.start)].label;
-      document.getElementById('info-agent').textContent = n.agent;
-      document.getElementById('info-project').textContent = n.project;
-      document.getElementById('info-start').textContent = fmt(n.start);
-      info.hidden = false;
+    const eHit = firstEnabledOrbHit();
+    const candidates = [];
+    if (lHit) candidates.push({ kind: 'live', hit: lHit });
+    if (sHit) candidates.push({ kind: 'spire', hit: sHit });
+    if (eHit) candidates.push({ kind: 'ember', hit: eHit });
+    candidates.sort((a, b) => a.hit.distance - b.hit.distance);
+    const best = candidates[0];
+    if (!best) return;
+    if (best.kind === 'live') {
+      showSessionInfo(best.hit.object.userData.session);
+    } else if (best.kind === 'spire') {
+      showClusterInfo(best.hit.object.userData);
     } else {
-      info.hidden = true;
+      showSessionInfo(nodes[best.hit.instanceId]);
     }
   });
 
@@ -691,30 +885,29 @@ async function boot() {
   renderer.domElement.addEventListener('dblclick', (e) => {
     ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
     ray.setFromCamera(ptr, camera);
+    const lHit = firstEnabledLiveHit();
     const sHit = ray.intersectObjects(spireMeshes, false)[0];
-    const eHit = ray.intersectObject(emberMesh, false)[0];
-    let target = null;
-    if (sHit && (!eHit || sHit.distance < eHit.distance)) {
-      target = sHit.object.getWorldPosition ? sHit.point.clone() : sHit.point.clone();
-    } else if (eHit) {
-      target = eHit.point.clone();
-    }
+    const eHit = firstEnabledOrbHit();
+    const candidates = [lHit, sHit, eHit].filter(Boolean).sort((a, b) => a.distance - b.distance);
+    const target = candidates[0] ? candidates[0].point.clone() : null;
     if (target) {
       // pull camera to ~10 units from the target along current view direction
       const dir = new THREE.Vector3().subVectors(camera.position, target).normalize();
       const dest = target.clone().addScaledVector(dir, 10);
-      controls.setLookAt(dest.x, dest.y, dest.z, target.x, target.y, target.z, true);
+      controls.setLookAt(dest.x, dest.y, dest.z, target.x, target.y, target.z, !staticMode);
+      if (staticMode && engineActive) drawOnce();
     }
   });
 
-  addEventListener('resize', () => {
+  const handleResize = () => {
     camera.aspect = innerWidth / innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(innerWidth, innerHeight);
     composer.setSize(innerWidth, innerHeight);
-  });
+  };
+  addEventListener('resize', handleResize);
 
-  window.atlasStrata = { bands: BANDS.map((b) => ({ label: b.label, count: b.count, h: b.h })), scars: scars.length, spires: spireMeshes.length / 2, total: nodes.length };
+  window.atlasStrata = { bands: BANDS.map((b) => ({ label: b.label, count: b.count, h: b.h })), scars: scars.length, spires: spireMeshes.length / 2, total: nodes.length, live: 0 };
   // test/capture hook: position the camera and look at a target.
   window.__strataCam = camera;
   window.__strataLook = (px, py, pz, tx, ty, tz) => {
@@ -723,30 +916,234 @@ async function boot() {
     composer.render();
     return true;
   };
+  // ---- agent filter -------------------------------------------------------
+  // Hides disabled-agent orbs by zero-scaling their instance matrices, and
+  // hides the floating agent shell/label visuals. Raycast hits are screened
+  // through agentEnabled() in the pointer handlers.
+  let agentFilter = null; // null = all agents enabled
+  function agentEnabled(agent) {
+    return !agentFilter || agentFilter.has(agent);
+  }
+  const _filterM = new THREE.Matrix4();
+  const _filterQ = new THREE.Quaternion();
+  const _filterS = new THREE.Vector3();
+  const _filterC = new THREE.Color();
+  function applyAgentFilter() {
+    // A cited orb counts only when its agent is enabled (visible); otherwise
+    // the citation set has no effect on the scene at all.
+    let citedVisible = false;
+    if (sessionHighlight.ids.size) {
+      for (const id of sessionHighlight.ids) {
+        const target = resolveSessionTarget(id);
+        if (target && agentEnabled(target.node.agent)) { citedVisible = true; break; }
+      }
+    }
+    nodes.forEach((n, i) => {
+      const target = sessionTargets.get(String(n.id));
+      if (!target) return;
+      const enabled = agentEnabled(n.agent);
+      const scale = enabled ? target.size : 0;
+      _filterS.setScalar(scale);
+      _filterM.compose(target.position, _filterQ, _filterS);
+      emberMesh.setMatrixAt(i, _filterM);
+      if (baseOrbColors) {
+        _filterC.setRGB(baseOrbColors[i * 3], baseOrbColors[i * 3 + 1], baseOrbColors[i * 3 + 2]);
+        if (citedVisible) {
+          if (enabled && sessionHighlight.ids.has(String(n.id))) {
+            _filterC.lerp(sessionHighlight.accent, 0.55).multiplyScalar(1.35);
+          } else {
+            _filterC.multiplyScalar(0.58);
+          }
+        }
+        emberMesh.setColorAt(i, _filterC);
+      }
+    });
+    emberMesh.instanceMatrix.needsUpdate = true;
+    if (emberMesh.instanceColor) emberMesh.instanceColor.needsUpdate = true;
+    for (const [agent, visuals] of agentVisuals) {
+      for (const obj of visuals) obj.visible = agentEnabled(agent);
+    }
+    for (const entry of liveOrbEntries) {
+      entry.group.visible = agentEnabled(entry.agent);
+    }
+    // Tether points follow session order given by the citation set so the
+    // luminous thread reads in the same sequence as the cited sources.
+    const tether = [];
+    for (const id of sessionHighlight.ids) {
+      const target = resolveSessionTarget(id);
+      if (target && agentEnabled(target.node.agent)) tether.push(target.position);
+    }
+    sessionHighlight.update(tether);
+  }
+
   const clock = new THREE.Clock();
+  let rafId = 0;
+  let engineActive = false;
   function frame() {
+    rafId = 0;
+    if (!engineActive) return;
     const dt = Math.min(0.05, clock.getDelta());
     const t = clock.getElapsedTime();
     orbMat.uniforms.uTime.value = t;
-    if (!staticMode) {
-      updateSparks(t);
-      river.material.color.setRGB(1.9 + Math.sin(t * 1.4) * 0.25, 1.45 + Math.sin(t * 1.4) * 0.2, 0.7);
-      dustPts.rotation.y = t * 0.01;
-      updateDepthReadout();
-      requestAnimationFrame(frame);
-    } else {
-      orbMat.uniforms.uTime.value = 3.0; // fixed swirl phase for deterministic capture
-    }
+    updateSparks(t);
+    animateLiveOrbs(t);
+    river.material.color.setRGB(0.79 + Math.sin(t * 1.4) * 0.04, 0.40 + Math.sin(t * 1.4) * 0.03, 0.09);
+    dustPts.rotation.y = t * 0.01;
+    updateDepthReadout();
+    rafId = requestAnimationFrame(frame);
     controls.update(dt);   // camera-controls needs delta for inertia/transitions
     composer.render();
   }
-  frame();
-  document.getElementById('loading').hidden = true;
-  document.body.dataset.ready = '1';
-}
+  // One deterministic pose + immediate redraws for static captures.
+  function drawOnce() {
+    orbMat.uniforms.uTime.value = 3.0; // fixed swirl phase for deterministic capture
+    controls.update(0.05);
+    updateDepthReadout();
+    composer.render();
+  }
+  function setActive(next) {
+    const value = Boolean(next);
+    if (value === engineActive) return;
+    engineActive = value;
+    controls.enabled = value;
+    if (value) {
+      clock.getDelta();          // drop the paused interval so nothing jumps
+      lastDepthIndex = -2;       // re-report depth on resume
+      if (staticMode && engineActive) drawOnce();
+      else if (!staticMode && !rafId) rafId = requestAnimationFrame(frame);
+    } else if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  }
 
-boot().catch((err) => {
-  document.getElementById('loading').textContent = `Amber Strata failed: ${err.message}`;
-  document.body.dataset.error = err.message;
-  console.error(err);
-});
+  class StrataViewport {
+    constructor() {
+      this.bands = BANDS.map((b) => ({ label: b.label, count: b.count }));
+    }
+
+    setActive(next) {
+      setActive(next);
+    }
+
+    focus(selection) {
+      if (!selection) return;
+      if (selection.kind === 'session') {
+        const hit = resolveSessionTarget(selection.id);
+        if (hit) flyCameraTo(hit.position, 10);
+        return;
+      }
+      const hit = lookupClusterTarget(selection.id);
+      if (hit) flyCameraTo(hit.target, Math.min(30, Math.max(12, hit.height * 0.35 + 7)));
+    }
+
+    reset() {
+      controls.setLookAt(
+        Math.sin(CAM_THETA) * 92, 62, Math.cos(CAM_THETA) * 92,
+        0, 18, 0,
+        !staticMode
+      );
+      if (staticMode && engineActive) drawOnce();
+    }
+
+    setAgents(enabledAgents) {
+      agentFilter = enabledAgents ? new Set(enabledAgents) : null;
+      applyAgentFilter();
+      if (staticMode && engineActive) drawOnce();
+    }
+
+    focusBand(index) {
+      const b = BANDS[index];
+      if (!b) return;
+      const y = b.top - b.h / 2;
+      const t = controls.getTarget(new THREE.Vector3(), false);
+      controls.setLookAt(
+        camera.position.x, y, camera.position.z,
+        t.x, y - 1, t.z,
+        !staticMode
+      );
+      if (staticMode && engineActive) drawOnce();
+    }
+
+    highlightSessions(ids, accentHex) {
+      sessionHighlight.set(ids, accentHex);
+      applyAgentFilter();
+      if (staticMode && engineActive) drawOnce();
+    }
+
+    clearHighlights() {
+      if (!sessionHighlight.ids.size) return;
+      sessionHighlight.clear();
+      applyAgentFilter();
+      if (staticMode && engineActive) drawOnce();
+    }
+
+    flyToSession(id) {
+      const hit = resolveSessionTarget(id);
+      if (hit) flyCameraTo(hit.position, 9);
+    }
+
+    setLiveSessions(deltaSessions) {
+      updateLiveOrbs(deltaSessions);
+    }
+
+    dispose() {
+      setActive(false);
+      removeEventListener('resize', handleResize);
+      clearLiveOrbs();
+      liveOrbGeo.dispose();
+      liveHaloGeo.dispose();
+      controls.dispose();
+      renderer.dispose();
+      if (renderer.domElement.parentNode) {
+        renderer.domElement.parentNode.removeChild(renderer.domElement);
+      }
+    }
+
+    setPerspective(mode, selection, bandIndex = 0) {
+      if (mode !== 'inside') {
+        this.reset();
+        return;
+      }
+      let anchor = null;
+      if (selection) {
+        if (selection.kind === 'session') {
+          const hit = resolveSessionTarget(selection.id);
+          if (hit) anchor = hit.position;
+        } else {
+          const hit = lookupClusterTarget(selection.id);
+          if (hit) anchor = hit.target;
+        }
+      }
+      if (!anchor) {
+        const band = BANDS[bandIndex] || BANDS[0];
+        anchor = new THREE.Vector3(0, band.top - 1.7, 0);
+      }
+      const eyeY = THREE.MathUtils.clamp(anchor.y, FLOOR_Y + 2, SURFACE_Y - 0.7);
+      // Step in from the cutaway side so the camera sits inside the crater,
+      // looking horizontally inward across the center/spires.
+      const out = new THREE.Vector3(Math.sin(CAM_THETA), 0, Math.cos(CAM_THETA));
+      const eye = new THREE.Vector3(anchor.x, eyeY, anchor.z).addScaledVector(out, 13);
+      const radial = Math.hypot(eye.x, eye.z);
+      const maxR = R - 7;
+      if (radial > maxR) { eye.x *= maxR / radial; eye.z *= maxR / radial; }
+      const gaze = new THREE.Vector3(
+        anchor.x - out.x * 14,
+        eyeY + 0.8,
+        anchor.z - out.z * 14
+      );
+      controls.setLookAt(eye.x, eye.y, eye.z, gaze.x, gaze.y, gaze.z, !staticMode);
+      if (staticMode && engineActive) drawOnce();
+    }
+  }
+
+  const engine = new StrataViewport();
+
+  engineActive = false;
+  controls.enabled = false;
+  setActive(active);
+  const loadingEl = document.getElementById('loading');
+  if (loadingEl) loadingEl.hidden = true;
+  document.body.dataset.ready = '1';
+  return engine;
+}
