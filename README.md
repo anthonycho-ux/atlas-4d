@@ -32,8 +32,6 @@ Step away from your terminal for three days and you come back to hundreds of dea
 - **Time as Depth:** Older work settles into deeper amber strata; recent sessions sit near the surface (`web/strata.js`, `web/memory-field.js`).
 - **Value & Role Materiality:** Sessions render as **Glass Marbles**, **Insight Crystals**, or **Shipped Cubes** on curved memory shelves, with a **Value / Agent** color toggle and **Semantic GPS** (`camera-controls`) flight.
 
-![Atlas 4D — Strata Interior & Memory Marbles](docs/images/atlas-4d-strata-closeup.png)
-
 ### 2. Visual Session Memory Refresher
 - **Instant Recall (`web/refresher-ui.js`, `memory_refresher.py`):** Instead of dumping raw logs, each selected session opens with a **4-beat SVG Story Arc**, a concise value hook, micro-chips, and confined local session screenshots — with full narratives and technical details tucked behind expandable sections.
 - **Terminal CLI:** Recall any session directly from your shell with `memory_refresher.py` (`--fast` for deterministic offline mode, `--json` for scripts).
