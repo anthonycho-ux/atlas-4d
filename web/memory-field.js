@@ -9,7 +9,7 @@ export const VALUE_COLORS = {
   architecture: '#5cc8ff', // Architecture Blue-Teal: Systems, code, debugging, specs, devin
   creative: '#c68bff',     // Creative Violet: Storytelling, UI/design, persona, visual work
   friction: '#ff8a5b',     // Friction Coral-Amber: Errors, blockers, lockouts, watchdogs, alerts
-  smoked: '#6b7285'        // Smoked Grey: Routine 1-turn pings & untouched old sessions
+  smoked: '#7c675e'        // Warm sepia-lavender: routine pings & untouched old sessions
 };
 
 const RE_FRICTION = /\b(error|fail(?:ed|ure)?|block(?:ed|er)?|lockout|watchdog|alert|crash|panic|broken|bug|timeout|refused|denied|401|403|500|exception|fatal)\b/i;
@@ -161,7 +161,8 @@ const ORB_FRAGMENT = /* glsl */`
     // Crisp specular glint from upper-right key light
     vec3 L = normalize(vec3(0.45, 0.82, 0.35));
     vec3 H = normalize(V + L);
-    float spec = pow(max(dot(N, H), 0.0), 56.0);
+    // Soft candle-glint rather than chrome: broad, warm, and low-energy.
+    float spec = pow(max(dot(N, H), 0.0), 18.0) * 0.55;
 
     float emphasis = clamp(vEmphasis, 0.0, 1.0);
     float highlight = clamp(vEmphasis - 1.0, 0.0, 1.0);
@@ -173,18 +174,20 @@ const ORB_FRAGMENT = /* glsl */`
     float rimDir = smoothstep(-0.2, 0.8, dot(N, L));
 
     if (dist > 16.0) {
-      // FAR LOD (0 noise octaves): cheap glowing core + Fresnel rim + subtle glint
-      float glow = core * 0.58 + fresnel * 0.34;
-      vec3 col = mix(vColorA, vColorB, 0.25 * fresnel) * glow + vec3(1.0, 0.97, 0.9) * spec * 0.35;
+      // FAR LOD: velvety radial subsurface cloud + a very slow breathing glow.
+      float breathe = 1.0 + 0.045 * sin(uTime * 0.55 + vSeed * 17.0);
+      float velvetCore = smoothstep(0.10, 0.58, ndv);
+      float glow = velvetCore * 0.60 * breathe + fresnel * 0.24;
+      vec3 col = mix(vColorA, vColorB, 0.22 * fresnel) * glow + vec3(1.0, 0.88, 0.64) * spec * 0.14;
       col *= mix(0.50, 1.0, emphasis);
-      col += mix(rimCyan, rimWarm, rimDir) * fresnel * (1.0 - emphasis) * 0.45;
-      col += rimWarm * (0.12 + 0.20 * core) * emphasis;
+      col += mix(rimCyan, rimWarm, rimDir) * fresnel * (1.0 - emphasis) * 0.30;
+      col += rimWarm * (0.12 + 0.20 * velvetCore) * emphasis * breathe;
       col *= 1.0 + 0.25 * emphasis + 0.20 * highlight;
-      col += rimWarm * (0.16 + 0.24 * core) * hover;
+      col += rimWarm * (0.16 + 0.24 * velvetCore) * hover;
       col *= 1.0 + 0.30 * hover;
       col *= depthAbsorb;
       col *= focusMul;
-      float a = clamp(core * 0.52 + fresnel * 0.42 + spec * 0.25, 0.06, 0.72);
+      float a = clamp(velvetCore * 0.46 + fresnel * 0.30 + spec * 0.10, 0.06, 0.66);
       a *= smoothstep(0.7, 2.2, dist);
       a *= mix(1.0, 0.72, uFocusDim * (1.0 - focus));
       gl_FragColor = vec4(col, a);
@@ -213,11 +216,13 @@ const ORB_FRAGMENT = /* glsl */`
     float ribbon = smoothstep(0.38, 0.72, mem);
     vec3 baseTint = mix(vColorA, vColorB, ribbon);
 
-    float memCore = core * mix(0.55, 0.92, detail);
-    float pulse = mix(1.0, 1.0 + 0.22 * sin(uTime * 2.2 + vSeed * 30.0), vLive);
-    vec3 memoryGlow = baseTint * (smoothstep(0.24, 0.86, mem) * mix(0.75, 1.2, detail) + memCore) * pulse;
-    vec3 shell = vColorA * fresnel * mix(0.45, 0.85, detail)
-      + vec3(1.0, 0.97, 0.92) * (pow(fresnel, 3.5) * mix(0.2, 0.5, detail) + spec * mix(0.55, 0.95, detail));
+    float breathe = 1.0 + (0.045 + 0.025 * emphasis) * sin(uTime * 0.55 + vSeed * 23.0);
+    float velvetCore = smoothstep(0.10, 0.52, ndv);
+    float memCore = velvetCore * mix(0.58, 0.96, detail);
+    float pulse = mix(1.0, 1.0 + 0.10 * sin(uTime * 1.1 + vSeed * 30.0), vLive) * breathe;
+    vec3 memoryGlow = baseTint * (smoothstep(0.20, 0.82, mem) * mix(0.58, 0.95, detail) + memCore) * pulse;
+    vec3 shell = vColorA * fresnel * mix(0.28, 0.55, detail)
+      + vec3(1.0, 0.90, 0.68) * (pow(fresnel, 2.2) * mix(0.10, 0.22, detail) + spec * mix(0.16, 0.30, detail));
 
     // Single-lookup optical glass refraction from the procedural studio MatCap.
     vec3 refr = refract(-V, N, 1.0 / 1.52);
@@ -238,7 +243,7 @@ const ORB_FRAGMENT = /* glsl */`
     col *= 1.0 + 0.25 * hover;
     col *= depthAbsorb;
     col *= focusMul;
-    float alpha = clamp(mem * 0.78 + memCore * 0.65 + fresnel * mix(0.35, 0.55, detail) + spec * 0.3, 0.14, 1.0);
+    float alpha = clamp(mem * 0.62 + memCore * 0.58 + fresnel * mix(0.24, 0.38, detail) + spec * 0.12, 0.14, 0.92);
     alpha *= smoothstep(0.7, 2.2, dist);
     alpha *= mix(1.0, 0.72, uFocusDim * (1.0 - focus));
     gl_FragColor = vec4(col, alpha);
@@ -280,6 +285,8 @@ export class MemoryField {
     this._springVel = 0;
     this._hoverApplied = false;
     this._camera = null;
+    this._lastCameraPosition = new THREE.Vector3();
+    this._springSettled = false;
     this._lastUpdateTime = null;
     this.hoverSpring = { lift: 0, scaleBoost: 0, vel: 0 };
     this.focusSelection = null;
@@ -479,8 +486,8 @@ export class MemoryField {
     const isShipped = rec.size >= 50 && (rec.agent === 'devin' || rec.hasShippedSignal);
     const isCore = rec.valueKey === 'joy' || rec.isShelfCited || rec.isLive || rec.size >= 200;
     const isLuminous = isCore || isShipped;
-    const obsidian = this._obsidianColor || (this._obsidianColor = new THREE.Color('#20222b'));
-    const cyanRim = this._cyanRimColor || (this._cyanRimColor = new THREE.Color('#394a5c'));
+    const obsidian = this._obsidianColor || (this._obsidianColor = new THREE.Color('#261d22'));
+    const cyanRim = this._cyanRimColor || (this._cyanRimColor = new THREE.Color('#5a4f62'));
     const warmGold = this._warmGoldColor || (this._warmGoldColor = new THREE.Color('#ffd56b'));
 
     if (this.colorMode === 'agent') {
@@ -699,6 +706,9 @@ export class MemoryField {
       }
     }
     this._rebuildHoverRecords();
+    // A target change invalidates any settled hover matrices; apply once after
+    // a full rebuild even if the spring has already reached its endpoint.
+    this._springSettled = false;
     if (this._springValue > 0) this._applyHoverToInstances();
   }
 
@@ -727,6 +737,9 @@ export class MemoryField {
     this._tmpMat.compose(this._tmpPos2, quat, this._tmpScale);
     bucket.mesh.setMatrixAt(rec.slot, this._tmpMat);
     bucket.aHover[rec.slot] = hover;
+    // Upload only this instance's matrix row and hover scalar, not all 4575.
+    bucket.mesh.instanceMatrix.addUpdateRange(rec.slot * 16, 16);
+    bucket.geometry.attributes.aHover.addUpdateRange(rec.slot, 1);
     bucket.mesh.instanceMatrix.needsUpdate = true;
     bucket.geometry.attributes.aHover.needsUpdate = true;
   }
@@ -898,18 +911,43 @@ export class MemoryField {
       }
     }
     this._lastUpdateTime = time;
+    let springMoving = false;
+    let cameraMoved = false;
+    let target = 0;
+    let hasActive = false;
     if (delta > 0) {
       const activeRec = this._hoverActiveIndex >= 0 ? this.records[this._hoverActiveIndex] : null;
-      const target = activeRec && this._agentEnabled(activeRec.agent) ? 1 : 0;
-      const omega = 18;
-      const x = this._springValue - target;
-      const exp = Math.exp(-omega * delta);
-      const temp = (this._springVel + omega * x) * delta;
-      this._springVel = (this._springVel - omega * temp) * exp;
-      this._springValue = target + (x + temp) * exp;
-      if (target === 0 && Math.abs(this._springValue) < 0.0005) {
-        this._springValue = 0;
+      hasActive = Boolean(activeRec && this._agentEnabled(activeRec.agent));
+      target = hasActive ? 1 : 0;
+      // Early-out integration: idle means no spring writes, and a spring resting
+      // at an endpoint does not keep re-uploading matrices every frame. A moving
+      // camera still invalidates a settled hover because the lift is view-facing.
+      const springNeedsIntegration = !this._springSettled
+        || Math.abs(this._springValue - target) > 0.0005
+        || Math.abs(this._springVel) > 0.0005;
+      if (springNeedsIntegration) {
+        const omega = 18;
+        const x = this._springValue - target;
+        const exp = Math.exp(-omega * delta);
+        const temp = (this._springVel + omega * x) * delta;
+        this._springVel = (this._springVel - omega * temp) * exp;
+        this._springValue = target + (x + temp) * exp;
+        if (target === 0 && Math.abs(this._springValue) < 0.0005) {
+          this._springValue = 0;
+          this._springVel = 0;
+        } else if (target === 1 && this._springValue > 0.9995) {
+          this._springValue = 1;
+          this._springVel = 0;
+        }
+      }
+      springMoving = Math.abs(this._springValue - target) > 0.0005 || Math.abs(this._springVel) > 0.0005;
+      if (!springMoving && this._springValue !== target) {
+        this._springValue = target;
         this._springVel = 0;
+      }
+      if (camera) {
+        cameraMoved = this._lastCameraPosition.distanceToSquared(camera.position) > 0.0004;
+        this._lastCameraPosition.copy(camera.position);
       }
       this.hoverSpring.lift = this._springValue * 0.35;
       this.hoverSpring.scaleBoost = this._springValue * 0.28;
@@ -921,8 +959,13 @@ export class MemoryField {
       if (Math.abs(this.focusDim - focusTarget) < 0.001) this.focusDim = focusTarget;
     }
     this.material.uniforms.uFocusDim.value = this.focusDim;
-    if (this._springValue > 0 || this._hoverApplied) {
+    const springActive = hasActive || this._springValue > 0.0001 || this._hoverApplied;
+    const needsWrite = springActive && (springMoving || !this._springSettled || cameraMoved);
+    if (needsWrite) {
       this._applyHoverToInstances();
+      this._springSettled = !springMoving && !cameraMoved;
+    } else if (!springActive) {
+      this._springSettled = true;
     }
   }
 

@@ -446,6 +446,100 @@ const FLOOR_FRAG = `
   }
 `;
 
+const SKY_VERT = `
+  varying vec3 vDir;
+  void main() {
+    vDir = normalize(position);
+    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mvPosition;
+  }
+`;
+
+const SKY_FRAG = `
+  varying vec3 vDir;
+  void main() {
+    float h = normalize(vDir).y * 0.5 + 0.5;
+    vec3 horizon = vec3(0.16, 0.09, 0.08); // warm umber #291714
+    vec3 zenith = vec3(0.08, 0.06, 0.13);  // deep plum-indigo #140f20
+    float dusk = smoothstep(0.08, 0.62, h);
+    vec3 col = mix(horizon, zenith, dusk);
+    col += vec3(0.16, 0.07, 0.025) * pow(1.0 - abs(normalize(vDir).y), 5.0);
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
+const GROUND_VERT = `
+  varying vec3 vWorldPos;
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const GROUND_FRAG = `
+  varying vec3 vWorldPos;
+  varying vec2 vUv;
+  ${SHADER_NOISE}
+  void main() {
+    vec2 xz = vWorldPos.xz;
+    float r = length(xz);
+    // Plush umber-plum matte-satin earth with fine procedural grain.
+    float grain = fbm(xz * 0.16) * 0.65 + fbm(xz * 0.72) * 0.35;
+    vec3 center = vec3(0.17, 0.10, 0.07);   // #2b1912
+    vec3 outer = vec3(0.14, 0.086, 0.12);   // #24161e
+    vec3 col = mix(center, outer, smoothstep(18.0, 155.0, r));
+    col *= 0.82 + grain * 0.30;
+    // Candlelit golden spill spreading out from the chamber island.
+    float spill = exp(-r * 0.035);
+    col += vec3(1.0, 0.52, 0.18) * spill * 0.15;
+    // Faint radial pathway lines, warm and broken like Headquarters island paths.
+    float theta = atan(xz.y, xz.x);
+    float path = pow(max(cos(theta * 7.0), 0.0), 24.0);
+    path *= smoothstep(210.0, 54.0, r) * smoothstep(36.0, 52.0, r);
+    col += vec3(0.72, 0.32, 0.11) * path * (0.10 + grain * 0.10);
+    // Settle into plum dusk instead of a hard circular edge, then melt into
+    // the same exponential twilight haze used by the rest of the scene.
+    col = mix(col, vec3(0.09, 0.065, 0.11), smoothstep(145.0, 220.0, r) * 0.75);
+    float fogDepth = length(cameraPosition - vWorldPos);
+    float fogFactor = 1.0 - exp(-0.0085 * 0.0085 * fogDepth * fogDepth);
+    col = mix(col, vec3(0.122, 0.078, 0.086), clamp(fogFactor, 0.0, 1.0));
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
+const MOTE_VERT = `
+  attribute float aPhase;
+  attribute float aSpeed;
+  uniform float uTime;
+  uniform float uPixelRatio;
+  varying float vAlpha;
+  void main() {
+    vec3 p = position;
+    float floorBase = ${'FLOOR_BASE_SENTINEL'};
+    float rise = mod(p.y - floorBase + uTime * aSpeed + aPhase * 57.0, 58.0);
+    p.y = floorBase + rise;
+    vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
+    gl_Position = projectionMatrix * mvPosition;
+    gl_PointSize = uPixelRatio * (7.0 + aPhase * 5.0) * clamp(90.0 / max(1.0, -mvPosition.z), 0.35, 2.0);
+    vAlpha = smoothstep(0.0, 7.0, rise) * smoothstep(58.0, 42.0, rise);
+  }
+`;
+
+const MOTE_FRAG = `
+  uniform vec3 uColor;
+  uniform float uOpacity;
+  varying float vAlpha;
+  void main() {
+    vec2 q = gl_PointCoord - 0.5;
+    float d2 = dot(q, q) * 4.0;
+    float radial = exp(-d2 * 5.5) * (1.0 - smoothstep(0.72, 1.0, sqrt(d2)));
+    gl_FragColor = vec4(uColor, radial * uOpacity * vAlpha);
+  }
+`;
+
 const SHAFT_VERT = `
   varying vec2 vUv;
   varying vec3 vWorldPos;
@@ -576,8 +670,8 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   container.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color('#070709');
-  scene.fog = new THREE.FogExp2('#070709', 0.0055);
+  scene.background = new THREE.Color('#140f20');
+  scene.fog = new THREE.FogExp2(0x1f1416, 0.0085);
   const shaderTime = { value: 0 };
 
   // Subtle image-based specular rim from a low-intensity PMREM room.
@@ -593,6 +687,21 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   // Main camera renders memory marbles (layer 1); the reflector's virtual camera does not.
   camera.layers.enable(1);
   camera.position.set(Math.sin(CAM_THETA) * 92, 66, Math.cos(CAM_THETA) * 92);
+
+  // Deep twilight sky dome: plum-indigo overhead melting to warm umber.
+  const skySphere = new THREE.Mesh(
+    new THREE.SphereGeometry(500, 32, 16),
+    new THREE.ShaderMaterial({
+      vertexShader: SKY_VERT,
+      fragmentShader: SKY_FRAG,
+      side: THREE.BackSide,
+      depthWrite: false,
+      depthTest: false,
+      fog: false
+    })
+  );
+  skySphere.renderOrder = -10;
+  scene.add(skySphere);
 
   // ---- navigation: camera-controls (Google Earth model) ------------------
   // Don't reinvent the wheel. camera-controls gives us, natively:
@@ -798,8 +907,8 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     new THREE.CircleGeometry(R * 1.02, 96),
     new THREE.ShaderMaterial({
       uniforms: {
-        uBaseColor: { value: new THREE.Color('#0b0b10') },
-        uF0: { value: 0.05 },
+        uBaseColor: { value: new THREE.Color('#24161e') },
+        uF0: { value: 0.035 },
         uPedestals: {
           value: Array.from({ length: PEDESTAL_POOL_MAX }, () => new THREE.Vector4(9999, 0, 9999, 0.001))
         },
@@ -822,17 +931,17 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     floor.material.uniforms.uHoverActive.value = hoverFloorActive;
   }
 
-  // 0.25x-resolution planar reflector disk over the obsidian floor, with a
-  // subtle radial opacity fade so reflections dissolve into the dark slate.
+  // 0.25x-resolution planar reflector disk over the honey-plum floor, with a
+  // subtle radial opacity fade so reflections dissolve into the warm ground.
   const reflector = new Reflector(new THREE.CircleGeometry(R * 1.02, 96), {
     clipBias: 0.003,
     textureWidth: Math.max(1, Math.floor(innerWidth * 0.25)),
     textureHeight: Math.max(1, Math.floor(innerHeight * 0.25)),
-    color: 0x16161c,
+    color: 0x28181b,
     multisample: 0,
     shader: OBSIDIAN_REFLECTOR_SHADER
   });
-  reflector.material.uniforms.uOpacity.value = 0.38;
+  reflector.material.uniforms.uOpacity.value = 0.34;
   reflector.material.uniforms.uRadius.value = R * 1.02;
   reflector.material.transparent = true;
   reflector.material.depthWrite = false;
@@ -840,6 +949,42 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   reflector.position.y = FLOOR_Y + 0.02;
   reflector.renderOrder = 1;
   scene.add(reflector);
+
+  // ---- warm earth island + distant horizon silhouettes --------------------
+  const ground = new THREE.Mesh(
+    new THREE.CircleGeometry(220, 128),
+    new THREE.ShaderMaterial({
+      vertexShader: GROUND_VERT,
+      fragmentShader: GROUND_FRAG,
+      depthWrite: true
+    })
+  );
+  ground.rotation.x = -Math.PI / 2;
+  ground.position.y = FLOOR_Y - 0.16;
+  scene.add(ground);
+
+  // Low, fog-softened curved shelf/ridge silhouettes seated on the far ground.
+  const ridgeSpecs = [
+    { theta: 2.15, radius: 78, height: 5.2, length: 1.45, color: '#2c1a22', opacity: 0.25 },
+    { theta: 3.05, radius: 96, height: 7.5, length: 1.25, color: '#251826', opacity: 0.22 },
+    { theta: 4.15, radius: 118, height: 6.3, length: 1.55, color: '#30202a', opacity: 0.20 },
+    { theta: 5.35, radius: 138, height: 8.4, length: 1.65, color: '#211722', opacity: 0.18 }
+  ];
+  for (const spec of ridgeSpecs) {
+    const ridge = new THREE.Mesh(
+      new THREE.CylinderGeometry(spec.radius, spec.radius * 1.012, spec.height, 96, 1, true, spec.theta, spec.length),
+      new THREE.MeshBasicMaterial({
+        color: spec.color,
+        transparent: true,
+        opacity: spec.opacity,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        fog: true
+      })
+    );
+    ridge.position.y = FLOOR_Y - 0.15 + spec.height * 0.5;
+    scene.add(ridge);
+  }
 
   // ---- scars: quiet stretches longer than 7 days --------------------------
   const starts = [...new Set(nodes.map((n) => n.start))].sort((a, b) => a - b);
@@ -1142,6 +1287,49 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     color: '#a08a60', size: 0.18, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false
   }));
   scene.add(dustPts);
+
+  // ~180 warm golden motes inside the diagonal candle shaft. Shader-only radial
+  // Gaussian sprites: no texture, no per-frame CPU writes.
+  const MOTE_COUNT = 180;
+  const motePositions = new Float32Array(MOTE_COUNT * 3);
+  const motePhase = new Float32Array(MOTE_COUNT);
+  const moteSpeed = new Float32Array(MOTE_COUNT);
+  for (let i = 0; i < MOTE_COUNT; i += 1) {
+    const t = hash01(`mote-t${i}`);
+    const a = hash01(`mote-a${i}`) * Math.PI * 2;
+    const rr = Math.sqrt(hash01(`mote-r${i}`)) * (4.5 + t * 4.0);
+    // Approximate the beam's diagonal volume: upper apex near the oculus,
+    // lower end reaching the inner floor.
+    const cx = 28 - t * 28;
+    const cy = FLOOR_Y + 3 + t * 58;
+    const cz = -3 + t * 2;
+    motePositions[i * 3] = cx + Math.sin(a) * rr;
+    motePositions[i * 3 + 1] = cy;
+    motePositions[i * 3 + 2] = cz + Math.cos(a) * rr;
+    motePhase[i] = hash01(`mote-p${i}`);
+    moteSpeed[i] = 0.16 + hash01(`mote-s${i}`) * 0.32;
+  }
+  const moteGeo = new THREE.BufferGeometry();
+  moteGeo.setAttribute('position', new THREE.BufferAttribute(motePositions, 3));
+  moteGeo.setAttribute('aPhase', new THREE.BufferAttribute(motePhase, 1));
+  moteGeo.setAttribute('aSpeed', new THREE.BufferAttribute(moteSpeed, 1));
+  const moteMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: shaderTime,
+      uPixelRatio: { value: maxPixelRatio },
+      uColor: { value: new THREE.Color('#ffd08a') },
+      uOpacity: { value: 0.34 }
+    },
+    vertexShader: MOTE_VERT.replace('FLOOR_BASE_SENTINEL', FLOOR_Y.toFixed(2)),
+    fragmentShader: MOTE_FRAG,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    toneMapped: false
+  });
+  const motes = new THREE.Points(moteGeo, moteMat);
+  motes.renderOrder = 3;
+  scene.add(motes);
 
   // ---- bloom --------------------------------------------------------------
   const composer = new EffectComposer(renderer);
@@ -1490,6 +1678,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     camera.updateProjectionMatrix();
     renderer.setSize(innerWidth, innerHeight);
     composer.setSize(innerWidth, innerHeight);
+    moteMat.uniforms.uPixelRatio.value = maxPixelRatio;
     reflector.getRenderTarget().setSize(
       Math.max(1, Math.floor(innerWidth * 0.25)),
       Math.max(1, Math.floor(innerHeight * 0.25))
