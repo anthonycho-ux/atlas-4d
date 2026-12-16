@@ -100,6 +100,36 @@ python3 -m unittest
 
 ---
 
+## The Museum Concept (Horizon) — Tools & Engines to Build This Look
+
+The screenshots above show the **working localhost skeleton** running today. The two concept frames below show where this exact architecture can go when pushed toward an **AI-native organizational memory museum** — quiet obsidian architecture, physical amber glass strata, and zero dashboard clutter:
+
+| Dark Matter Audit (1 Shipped Cube vs. 25 Submerged Sessions) | Narrative Drift Radar (`Emerging` Spire vs. `Cooling` Monolith) |
+| :---: | :---: |
+| ![Concept — Dark Matter Audit](docs/images/concept-dark-matter-strata.jpg) | ![Concept — Narrative Drift Radar](docs/images/concept-narrative-drift.jpg) |
+
+If you want to fork the skeleton and render this exact museum fidelity yourself, here is the practical stack by tier:
+
+1. **In the Browser (Extending This Repo — Zero Build Step):**
+   - **Three.js WebGPU / TSL (`three` r187+):** Upgrade from basic `WebGLRenderer` to `WebGPURenderer` + Three Shading Language (`TSL`) for physically based glass refraction (`MeshPhysicalMaterial` with `transmission`, `ior: 1.52`, `thickness`, and amber `attenuationColor`).
+   - **Lighting & Atmosphere:** Studio HDRI environment maps (`PMREMGenerator` + `RGBELoader`), planar/screen-space floor reflections (`Reflector`) for the curved dark-glass amphitheater, subtle `UnrealBloomPass` for the Shipped Cube and Emerging Spire, and additive volumetric light-shaft shaders.
+2. **Pre-Baked Spatial Environments (Fastest Route to Photorealism):**
+   - **Blender (Cycles) or World Labs Marble (`.spz`):** Author the obsidian museum chamber, concentric floor rings, and amber strata walls once, export as a Gaussian splat (`.spz`) or baked lightmap glTF, and render dynamic Three.js memory marbles inside it at 60fps.
+3. **Native Desktop / Installation Engines (Path-Traced Caustics & Volumetric Fog):**
+   - **Unreal Engine 5 (Lumen + Substrate)** or **Unity (HDRP):** Best fit if you want real-time caustics through layered amber glass and true volumetric god-rays driven by live Git/agent telemetry.
+4. **Org-Scale Data Spine:**
+   - Combine read-only agent session indexing (`extract_local.py` pattern) with Git PR/commit hooks (to separate **Shipped Cubes** from submerged **Dark Matter** marbles) and `sqlite-vec` / DuckDB for cross-team semantic clustering.
+
+### Lightweight / iGPU Path (60fps Without Raytracing)
+If you are running on integrated graphics (e.g., AMD Radeon Vega iGPU) rather than a discrete GPU, brute-force `transmission` passes and shadow maps tank frame rate. `web/memory-field.js` and `web/strata.js` use five closed-form shader illusions instead:
+- **Analytic Light Shafts:** Additive cone meshes with closed-form Fresnel + Beer-Lambert falloff (`0` raymarch loops).
+- **256×256 Studio MatCap LUT Refraction:** Procedural obsidian/amber `DataTexture` sampled via `refract(-V, N, 1.0/1.52)` in a single texture lookup.
+- **Domain-Warped Strata + Beer-Lambert Depth Absorption:** 2D `fbm(p + fbm(p))` geological bands and exponential depth tinting (`exp(-depth * k)`).
+- **Schlick Fresnel Floor Sheen:** Grazing reflection curve (`F0 + (1 - F0) * pow(1 - NdotV, 5)`) without full-resolution `Reflector` passes.
+- **Analytic SDF Contact Pools:** Closed-form floor AO and warm emissive bounce around Core Memory pedestals (`0` shadow maps).
+
+---
+
 ## Design Lineage
 
 Atlas 4D draws on visual and cognitive ideas from Pixar's *Inside Out*, World Labs Marble, Ben Hunt's narrative intelligence (*Epsilon Theory*), Daniel C. Dennett's *Multiple Drafts* model (*Consciousness Explained*), Bret Victor's explorable explanations, and Edward Tufte's information density. Full references and synthesis notes live in [`docs/references/ATLAS_4D_REFERENCES.md`](docs/references/ATLAS_4D_REFERENCES.md).

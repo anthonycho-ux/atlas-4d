@@ -17,9 +17,58 @@ const RE_CREATIVE = /\b(story|narrative|ui|ux|design|persona|visual|shader|studi
 const RE_ARCH = /\b(system|arch(?:itecture)?|code|debug|spec|build|repo|fix|test|implement|api|server|worker|schema|db|sql|cli|refactor|deploy|pipeline|infra|git|pr|commit)\b/i;
 const RE_SHIPPED = /\b(build|repo|fix|test|implement|spec|ship(?:ped)?|merge|pr|commit|deploy|refactor|feature)\b/i;
 
+function smoothstep01(edge0, edge1, x) {
+  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+// Procedural 256x256 Studio MatCap LUT: obsidian ceiling, warm amber rim light,
+// subtle cyan fill. Generated once per MemoryField; sampled with one lookup.
+function createStudioMatCapLut() {
+  const size = 256;
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const u = (x + 0.5) / size;
+      const v = (y + 0.5) / size;
+      const px = u * 2 - 1;
+      const py = v * 2 - 1;
+      const topLight = smoothstep01(0.95, 0.15, Math.hypot(px - 0.28, py - 0.58));
+      const warmRim = smoothstep01(1.05, 0.35, Math.hypot(px + 0.55, py + 0.35));
+      const cyanFill = smoothstep01(0.85, 0.1, Math.hypot(px + 0.62, py - 0.45));
+      let r = 0.025;
+      let g = 0.025;
+      let b = 0.032;
+      const top = Math.pow(topLight, 2.2) * 1.15;
+      r += 1.0 * top; g += 0.84 * top; b += 0.54 * top;
+      const warm = Math.pow(warmRim, 2.0) * 0.55;
+      r += 0.95 * warm; g += 0.45 * warm; b += 0.18 * warm;
+      const cyan = Math.pow(cyanFill, 2.4) * 0.28;
+      r += 0.32 * cyan; g += 0.72 * cyan; b += 0.95 * cyan;
+      const idx = (y * size + x) * 4;
+      data[idx] = Math.min(255, Math.max(0, Math.round(r * 255)));
+      data[idx + 1] = Math.min(255, Math.max(0, Math.round(g * 255)));
+      data[idx + 2] = Math.min(255, Math.max(0, Math.round(b * 255)));
+      data[idx + 3] = 255;
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 const ORB_VERTEX = /* glsl */`
   attribute float aLive;
   attribute float aSeed;
+  attribute float aDepth;
+  attribute float aEmphasis;
+  attribute float aHover;
+  attribute float aFocus;
   attribute vec3 aColorA;
   attribute vec3 aColorB;
   varying vec3 vColorA;
@@ -29,11 +78,19 @@ const ORB_VERTEX = /* glsl */`
   varying vec3 vPosLocal;
   varying float vLive;
   varying float vSeed;
+  varying float vDepth;
+  varying float vEmphasis;
+  varying float vHover;
+  varying float vFocus;
   void main() {
     vColorA = aColorA;
     vColorB = aColorB;
     vLive = aLive;
     vSeed = aSeed;
+    vDepth = aDepth;
+    vEmphasis = aEmphasis;
+    vHover = aHover;
+    vFocus = aFocus;
     vPosLocal = position;
     vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
     vec4 mvPosition = viewMatrix * worldPos;
@@ -46,6 +103,8 @@ const ORB_VERTEX = /* glsl */`
 const ORB_FRAGMENT = /* glsl */`
   precision highp float;
   uniform float uTime;
+  uniform float uFocusDim;
+  uniform sampler2D uMatCap;
   varying vec3 vColorA;
   varying vec3 vColorB;
   varying vec3 vNormalW;
@@ -53,6 +112,10 @@ const ORB_FRAGMENT = /* glsl */`
   varying vec3 vPosLocal;
   varying float vLive;
   varying float vSeed;
+  varying float vDepth;
+  varying float vEmphasis;
+  varying float vHover;
+  varying float vFocus;
 
   float hash(vec3 p) {
     p = fract(p * 0.3183099 + 0.1);
@@ -89,6 +152,8 @@ const ORB_FRAGMENT = /* glsl */`
     float ndv = abs(dot(N, V));
     float fresnel = pow(1.0 - ndv, 2.4);
     float dist = length(vViewW);
+    // Beer-Lambert depth absorption: deeper strata shift gold -> smoked coral-ember.
+    vec3 depthAbsorb = exp(-vDepth * vec3(0.18, 0.55, 1.25));
 
     // View-aligned interior core (fixes the legacy length(vPosLocal) core=0 bug)
     float core = smoothstep(0.05, 0.88, ndv);
@@ -98,12 +163,30 @@ const ORB_FRAGMENT = /* glsl */`
     vec3 H = normalize(V + L);
     float spec = pow(max(dot(N, H), 0.0), 56.0);
 
+    float emphasis = clamp(vEmphasis, 0.0, 1.0);
+    float highlight = clamp(vEmphasis - 1.0, 0.0, 1.0);
+    float hover = clamp(vHover, 0.0, 1.0);
+    float focus = clamp(vFocus, 0.0, 1.0);
+    float focusMul = 1.0 - uFocusDim * (1.0 - focus);
+    vec3 rimWarm = vec3(1.0, 0.72, 0.38);
+    vec3 rimCyan = vec3(0.38, 0.72, 0.95);
+    float rimDir = smoothstep(-0.2, 0.8, dot(N, L));
+
     if (dist > 16.0) {
       // FAR LOD (0 noise octaves): cheap glowing core + Fresnel rim + subtle glint
       float glow = core * 0.58 + fresnel * 0.34;
       vec3 col = mix(vColorA, vColorB, 0.25 * fresnel) * glow + vec3(1.0, 0.97, 0.9) * spec * 0.35;
+      col *= mix(0.50, 1.0, emphasis);
+      col += mix(rimCyan, rimWarm, rimDir) * fresnel * (1.0 - emphasis) * 0.45;
+      col += rimWarm * (0.12 + 0.20 * core) * emphasis;
+      col *= 1.0 + 0.25 * emphasis + 0.20 * highlight;
+      col += rimWarm * (0.16 + 0.24 * core) * hover;
+      col *= 1.0 + 0.30 * hover;
+      col *= depthAbsorb;
+      col *= focusMul;
       float a = clamp(core * 0.52 + fresnel * 0.42 + spec * 0.25, 0.06, 0.72);
       a *= smoothstep(0.7, 2.2, dist);
+      a *= mix(1.0, 0.72, uFocusDim * (1.0 - focus));
       gl_FragColor = vec4(col, a);
       return;
     }
@@ -136,9 +219,28 @@ const ORB_FRAGMENT = /* glsl */`
     vec3 shell = vColorA * fresnel * mix(0.45, 0.85, detail)
       + vec3(1.0, 0.97, 0.92) * (pow(fresnel, 3.5) * mix(0.2, 0.5, detail) + spec * mix(0.55, 0.95, detail));
 
-    vec3 col = memoryGlow + shell;
+    // Single-lookup optical glass refraction from the procedural studio MatCap.
+    vec3 refr = refract(-V, N, 1.0 / 1.52);
+    vec2 swirlUv = vec2(mem - 0.5) * 0.055 + vec2(sin(ang * 0.7), cos(ang * 0.7)) * 0.018;
+    vec2 lutUv = refr.xy * 0.44 + 0.5 + swirlUv;
+    vec3 glass = texture2D(uMatCap, clamp(lutUv, 0.002, 0.998)).rgb;
+    vec3 glassRefr = glass * (0.30 + 0.95 * vColorA) * (0.45 + 0.55 * core);
+
+    vec3 col = memoryGlow + shell + glassRefr * mix(0.30, 0.52, detail);
+    // Routine marbles: darker smoked obsidian glass with subtle warm/cyan rim.
+    // Core / Shipped / Insight items carry the warm gold glow.
+    col *= mix(0.50, 1.0, emphasis);
+    vec3 obsidianRim = mix(rimCyan, rimWarm, rimDir) * fresnel * mix(0.35, 0.65, detail);
+    col += obsidianRim * (1.0 - emphasis) * 0.55;
+    col += rimWarm * (0.28 + 0.28 * core) * emphasis * pulse;
+    col *= 1.0 + 0.45 * emphasis + 0.35 * highlight;
+    col += rimWarm * (0.32 + 0.30 * core) * hover;
+    col *= 1.0 + 0.25 * hover;
+    col *= depthAbsorb;
+    col *= focusMul;
     float alpha = clamp(mem * 0.78 + memCore * 0.65 + fresnel * mix(0.35, 0.55, detail) + spec * 0.3, 0.14, 1.0);
     alpha *= smoothstep(0.7, 2.2, dist);
+    alpha *= mix(1.0, 0.72, uFocusDim * (1.0 - focus));
     gl_FragColor = vec4(col, alpha);
   }
 `;
@@ -149,6 +251,11 @@ export class MemoryField {
     this.nodes = Array.isArray(nodes) ? nodes : [];
     this.now = options.now || Math.max(...this.nodes.map((n) => n.end || n.start || 0), 0);
     this.bands = options.bands || [];
+    this.surfaceY = this.bands.length && Number.isFinite(this.bands[0].top) ? this.bands[0].top : 30;
+    this.floorY = this.bands.length && Number.isFinite(this.bands[this.bands.length - 1].bottom)
+      ? this.bands[this.bands.length - 1].bottom
+      : -6.8;
+    this.depthRange = Math.max(1, this.surfaceY - this.floorY);
     this.bandIndex = options.bandIndex;
     this.yForTime = options.yForTime;
     this.ageFactor = options.ageFactor;
@@ -163,14 +270,37 @@ export class MemoryField {
     this.highlightAccent = new THREE.Color('#ffd66b');
     this.liveOverrides = new Set();
 
+    // Pass 2 tactile state: hover/focus hold-up spring, neighbor nudge, focus dim.
+    this.hoveredId = null;
+    this.focusedId = null;
+    this._hoverActiveIndex = -1;
+    this._hoverNeighbors = [];
+    this._hoverRecords = [];
+    this._springValue = 0;
+    this._springVel = 0;
+    this._hoverApplied = false;
+    this._camera = null;
+    this._lastUpdateTime = null;
+    this.hoverSpring = { lift: 0, scaleBoost: 0, vel: 0 };
+    this.focusSelection = null;
+    this.focusDim = 0;
+    this._focusedIds = new Set();
+    this._focusedClusterKeys = new Set();
+    this._focusCenter = new THREE.Vector3();
+
     this.positions = new Float32Array(this.nodes.length * 3);
     this.records = new Array(this.nodes.length);
     this.byId = new Map();
 
+    this.matCapLut = createStudioMatCapLut();
     this.material = new THREE.ShaderMaterial({
       vertexShader: ORB_VERTEX,
       fragmentShader: ORB_FRAGMENT,
-      uniforms: { uTime: { value: 0 } },
+      uniforms: {
+        uTime: { value: 0 },
+        uFocusDim: { value: 0 },
+        uMatCap: { value: this.matCapLut }
+      },
       transparent: true,
       depthWrite: true,
       blending: THREE.NormalBlending
@@ -188,6 +318,8 @@ export class MemoryField {
     this._tmpScale = new THREE.Vector3();
     this._tmpColA = new THREE.Color();
     this._tmpColB = new THREE.Color();
+    this._tmpPos2 = new THREE.Vector3();
+    this._tmpLift = new THREE.Vector3();
     this._isoQuat = new THREE.Quaternion().setFromEuler(
       new THREE.Euler(Math.atan(1 / Math.SQRT2), Math.PI / 4, 0)
     );
@@ -205,11 +337,19 @@ export class MemoryField {
   _createBucket(kind, geometry, capacity) {
     const aLive = new Float32Array(capacity);
     const aSeed = new Float32Array(capacity);
+    const aDepth = new Float32Array(capacity);
+    const aEmphasis = new Float32Array(capacity);
+    const aHover = new Float32Array(capacity);
+    const aFocus = new Float32Array(capacity);
     const aColorA = new Float32Array(capacity * 3);
     const aColorB = new Float32Array(capacity * 3);
 
     geometry.setAttribute('aLive', new THREE.InstancedBufferAttribute(aLive, 1));
     geometry.setAttribute('aSeed', new THREE.InstancedBufferAttribute(aSeed, 1));
+    geometry.setAttribute('aDepth', new THREE.InstancedBufferAttribute(aDepth, 1));
+    geometry.setAttribute('aEmphasis', new THREE.InstancedBufferAttribute(aEmphasis, 1));
+    geometry.setAttribute('aHover', new THREE.InstancedBufferAttribute(aHover, 1));
+    geometry.setAttribute('aFocus', new THREE.InstancedBufferAttribute(aFocus, 1));
     geometry.setAttribute('aColorA', new THREE.InstancedBufferAttribute(aColorA, 3));
     geometry.setAttribute('aColorB', new THREE.InstancedBufferAttribute(aColorB, 3));
 
@@ -224,6 +364,10 @@ export class MemoryField {
       mesh,
       aLive,
       aSeed,
+      aDepth,
+      aEmphasis,
+      aHover,
+      aFocus,
       aColorA,
       aColorB,
       slotToNode: new Int32Array(capacity)
@@ -279,6 +423,7 @@ export class MemoryField {
       const bi = this.bandIndex(n.start);
       if (this.bands[bi]) this.bands[bi].count += 1;
       const y = this.yForTime(n.start) - this.hash01(id, 7) * 0.25;
+      const depthNorm = Math.min(1, Math.max(0, (this.surfaceY - y) / this.depthRange));
 
       this.positions[i * 3] = x;
       this.positions[i * 3 + 1] = y;
@@ -304,6 +449,7 @@ export class MemoryField {
         bandIdx: bi,
         glow,
         ageDays,
+        depthNorm,
         seed: this.hash01(id, 13),
         churn: isLive ? 1.0 : (bi === 0 ? 0.45 : Math.max(0.04, glow * 0.3)),
         isLive,
@@ -317,7 +463,8 @@ export class MemoryField {
         id,
         node: n,
         position: rec.position,
-        size: radiusScale
+        size: radiusScale,
+        index: i
       });
     }
   }
@@ -329,21 +476,40 @@ export class MemoryField {
   _computeColors(rec, citedVisible) {
     const colA = this._tmpColA;
     const colB = this._tmpColB;
+    const isShipped = rec.size >= 50 && (rec.agent === 'devin' || rec.hasShippedSignal);
+    const isCore = rec.valueKey === 'joy' || rec.isShelfCited || rec.isLive || rec.size >= 200;
+    const isLuminous = isCore || isShipped;
+    const obsidian = this._obsidianColor || (this._obsidianColor = new THREE.Color('#20222b'));
+    const cyanRim = this._cyanRimColor || (this._cyanRimColor = new THREE.Color('#394a5c'));
+    const warmGold = this._warmGoldColor || (this._warmGoldColor = new THREE.Color('#ffd56b'));
 
     if (this.colorMode === 'agent') {
       const bandHex = (this.bands[rec.bandIdx] && this.bands[rec.bandIdx].hex) || '#ffb44f';
       colA.set(this.agentHex[rec.agent] || '#ffffff').lerp(new THREE.Color(bandHex), 0.35);
-      colA.multiplyScalar(rec.bandIdx === 0 ? 1.5 : 0.28 + rec.glow * 0.72);
-      colB.copy(colA).lerp(new THREE.Color('#ffe9b8'), rec.isLive || rec.isShelfCited ? 0.48 : 0.18);
+      if (isLuminous) {
+        colA.multiplyScalar(rec.bandIdx === 0 ? 1.35 : 0.42 + rec.glow * 0.65);
+        colB.copy(colA).lerp(warmGold, rec.isLive || rec.isShelfCited ? 0.5 : 0.28);
+      } else {
+        colA.lerp(obsidian, 0.56).multiplyScalar(rec.bandIdx === 0 ? 0.78 : 0.42 + rec.glow * 0.16);
+        colB.copy(colA).lerp(cyanRim, 0.28);
+      }
     } else {
       const valueHex = VALUE_COLORS[rec.valueKey] || VALUE_COLORS.architecture;
       colA.set(valueHex);
-      if (rec.valueKey === 'smoked') {
-        colA.multiplyScalar(0.32 + rec.glow * 0.22);
-        colB.copy(colA).multiplyScalar(1.15);
+      if (!isLuminous) {
+        colA.lerp(obsidian, 0.56);
+        const routineScale = rec.valueKey === 'smoked'
+          ? 0.38 + rec.glow * 0.14
+          : (rec.bandIdx === 0 ? 0.78 : 0.42 + rec.glow * 0.16);
+        colA.multiplyScalar(routineScale);
+        colB.copy(colA).lerp(cyanRim, 0.28);
       } else if (rec.valueKey === 'joy') {
         colA.multiplyScalar(rec.isLive || rec.isShelfCited ? 1.45 : 1.05 + rec.glow * 0.3);
         colB.set('#fff4cc').multiplyScalar(1.2);
+      } else if (isShipped) {
+        colA.multiplyScalar(rec.bandIdx === 0 ? 1.25 : 0.55 + rec.glow * 0.65);
+        colA.lerp(warmGold, 0.38);
+        colB.set('#fff0c2').multiplyScalar(1.15);
       } else {
         colA.multiplyScalar(rec.bandIdx === 0 ? 1.32 : 0.42 + rec.glow * 0.72);
         const ribbonTint = rec.isShelfCited || rec.size >= 120 ? '#ffd56b' : '#ffffff';
@@ -383,6 +549,8 @@ export class MemoryField {
       const slot = counts[bucketIdx]++;
 
       bucket.slotToNode[slot] = i;
+      rec.bucketIdx = bucketIdx;
+      rec.slot = slot;
 
       const scale = enabled ? rec.radiusScale : 0;
       this._tmpScale.setScalar(scale);
@@ -394,6 +562,12 @@ export class MemoryField {
 
       bucket.aLive[slot] = rec.isLive ? 1.0 : rec.churn;
       bucket.aSeed[slot] = rec.seed;
+      bucket.aDepth[slot] = rec.depthNorm;
+      bucket.aHover[slot] = 0;
+      bucket.aFocus[slot] = this._isRecordFocused(rec) ? 1.0 : 0.0;
+      const isHighlighted = citedVisible && this._agentEnabled(rec.agent) && this.highlightIds.has(rec.id);
+      const isLuminous = rec.valueKey === 'joy' || rec.isShelfCited || rec.isLive || rec.size >= 200 || bucketIdx === 2;
+      bucket.aEmphasis[slot] = isHighlighted ? 2.0 : (citedVisible ? 0.25 : (isLuminous ? 1.0 : 0.0));
 
       this._computeColors(rec, citedVisible);
       bucket.aColorA[slot * 3] = this._tmpColA.r;
@@ -410,9 +584,226 @@ export class MemoryField {
       bucket.mesh.instanceMatrix.needsUpdate = true;
       bucket.geometry.attributes.aLive.needsUpdate = true;
       bucket.geometry.attributes.aSeed.needsUpdate = true;
+      bucket.geometry.attributes.aDepth.needsUpdate = true;
+      bucket.geometry.attributes.aEmphasis.needsUpdate = true;
+      bucket.geometry.attributes.aHover.needsUpdate = true;
+      bucket.geometry.attributes.aFocus.needsUpdate = true;
       bucket.geometry.attributes.aColorA.needsUpdate = true;
       bucket.geometry.attributes.aColorB.needsUpdate = true;
     }
+    if (this._hoverActiveIndex >= 0 && this._springValue > 0) {
+      this._applyHoverToInstances();
+    }
+  }
+
+  _isRecordFocused(rec) {
+    if (!this.focusSelection) return true;
+    if (this._focusedIds.has(rec.id)) return true;
+    if (this._focusedClusterKeys.size) {
+      const cid = rec.node && rec.node.cluster_id;
+      if (cid !== undefined && cid !== null) {
+        const cs = String(cid);
+        if (this._focusedClusterKeys.has(cs) || this._focusedClusterKeys.has(`idea:${cs}`)) return true;
+      }
+    }
+    return false;
+  }
+
+  setFocusSelection(selection) {
+    if (!selection) {
+      this.focusSelection = null;
+      this._focusedIds.clear();
+      this._focusedClusterKeys.clear();
+      this._rebuildInstances();
+      return;
+    }
+    const sel = typeof selection === 'string' ? { id: selection, kind: 'session' } : selection;
+    this.focusSelection = sel;
+    this._focusedIds = new Set();
+    this._focusedClusterKeys = new Set();
+    const id = sel.id !== undefined && sel.id !== null ? String(sel.id) : null;
+    if (id) this._focusedIds.add(id);
+    let center = null;
+    const target = id ? this.byId.get(id) : null;
+    if (target) {
+      center = target.position;
+    } else if (sel.position && Number.isFinite(sel.position.x)) {
+      this._focusCenter.set(sel.position.x, sel.position.y, sel.position.z);
+      center = this._focusCenter;
+    }
+    const clusterRaw = sel.clusterId !== undefined && sel.clusterId !== null
+      ? String(sel.clusterId)
+      : (sel.kind === 'cluster' && id ? id : null);
+    if (clusterRaw) {
+      const numeric = clusterRaw.replace(/^idea:/, '');
+      this._focusedClusterKeys.add(clusterRaw);
+      this._focusedClusterKeys.add(numeric);
+      this._focusedClusterKeys.add(`idea:${numeric}`);
+      for (const rec of this.records) {
+        if (this._isRecordFocused(rec)) this._focusedIds.add(rec.id);
+      }
+    }
+    if (center) {
+      const radius = Number.isFinite(sel.radius) ? sel.radius : 2.4;
+      const r2 = radius * radius;
+      for (const rec of this.records) {
+        if (rec.position.distanceToSquared(center) <= r2) this._focusedIds.add(rec.id);
+      }
+    }
+    this._rebuildInstances();
+  }
+
+  setHovered(nodeId) {
+    const id = nodeId === null || nodeId === undefined ? null : String(nodeId);
+    if (this.hoveredId === id) return;
+    this.hoveredId = id;
+    this._syncHoverTarget();
+  }
+
+  setFocused(nodeId) {
+    const id = nodeId === null || nodeId === undefined ? null : String(nodeId);
+    if (this.focusedId === id) return;
+    this.focusedId = id;
+    this._syncHoverTarget();
+  }
+
+  _syncHoverTarget() {
+    const activeId = this.hoveredId || this.focusedId;
+    const target = activeId ? this.byId.get(activeId) : null;
+    const idx = target && target.index !== undefined ? target.index : -1;
+    if (idx === this._hoverActiveIndex) return;
+    this._restoreHoverRecords();
+    this._hoverActiveIndex = idx;
+    this._hoverNeighbors = [];
+    if (idx >= 0) {
+      const active = this.records[idx];
+      if (active) {
+        const maxDist = 2.2;
+        const maxNeighbors = 48;
+        const near = [];
+        for (let i = 0; i < this.records.length; i += 1) {
+          if (i === idx) continue;
+          const rec = this.records[i];
+          const d2 = rec.position.distanceToSquared(active.position);
+          if (d2 > 0.0001 && d2 < maxDist * maxDist) {
+            near.push({ rec, d: Math.sqrt(d2) });
+          }
+        }
+        near.sort((a, b) => a.d - b.d);
+        const count = Math.min(maxNeighbors, near.length);
+        for (let i = 0; i < count; i += 1) {
+          const n = near[i];
+          const dir = new THREE.Vector3().subVectors(n.rec.position, active.position).normalize();
+          this._hoverNeighbors.push({ rec: n.rec, dir, weight: Math.max(0, 1 - n.d / maxDist) });
+        }
+      }
+    }
+    this._rebuildHoverRecords();
+    if (this._springValue > 0) this._applyHoverToInstances();
+  }
+
+  _rebuildHoverRecords() {
+    this._hoverRecords = [];
+    if (this._hoverActiveIndex < 0) return;
+    const active = this.records[this._hoverActiveIndex];
+    if (active) this._hoverRecords.push({ rec: active, active: true });
+    for (const n of this._hoverNeighbors) {
+      this._hoverRecords.push({ rec: n.rec, active: false, dir: n.dir, weight: n.weight });
+    }
+  }
+
+  _baseScale(rec) {
+    return this._agentEnabled(rec.agent) ? rec.radiusScale : 0;
+  }
+
+  _writeRecord(rec, px, py, pz, scale, hover) {
+    const bucket = this.buckets[rec.bucketIdx];
+    if (!bucket || rec.slot === undefined || rec.slot < 0) return;
+    const quat = rec.bucketIdx === 2
+      ? this._isoQuat
+      : (rec.bucketIdx === 1 ? this._crystalQuat : this._identQuat);
+    this._tmpPos2.set(px, py, pz);
+    this._tmpScale.setScalar(scale);
+    this._tmpMat.compose(this._tmpPos2, quat, this._tmpScale);
+    bucket.mesh.setMatrixAt(rec.slot, this._tmpMat);
+    bucket.aHover[rec.slot] = hover;
+    bucket.mesh.instanceMatrix.needsUpdate = true;
+    bucket.geometry.attributes.aHover.needsUpdate = true;
+  }
+
+  _restoreHoverRecords() {
+    if (!this._hoverRecords || !this._hoverRecords.length) return;
+    for (const entry of this._hoverRecords) {
+      const rec = entry.rec;
+      if (!rec) continue;
+      this._writeRecord(rec, rec.position.x, rec.position.y, rec.position.z, this._baseScale(rec), 0);
+    }
+    this._hoverRecords = [];
+  }
+
+  _applyHoverToInstances() {
+    if (!this._hoverRecords || !this._hoverRecords.length) {
+      this._hoverApplied = false;
+      return;
+    }
+    const value = Math.max(0, this._springValue);
+    if (value <= 0.0001) {
+      for (const entry of this._hoverRecords) {
+        const rec = entry.rec;
+        if (!rec) continue;
+        this._writeRecord(rec, rec.position.x, rec.position.y, rec.position.z, this._baseScale(rec), 0);
+      }
+      this._hoverApplied = false;
+      return;
+    }
+    const activeEntry = this._hoverRecords[0];
+    if (activeEntry && activeEntry.active) {
+      const active = activeEntry.rec;
+      const enabled = this._agentEnabled(active.agent);
+      if (enabled) {
+        const liftDir = this._tmpLift;
+        if (this._camera) {
+          liftDir.copy(this._camera.position).sub(active.position);
+          if (liftDir.lengthSq() < 1e-6) liftDir.set(0, 1, 0);
+          else liftDir.normalize();
+          liftDir.y = Math.max(liftDir.y, 0.45);
+          liftDir.normalize();
+        } else {
+          liftDir.set(0, 1, 0);
+        }
+        const lift = 0.35 * value;
+        const scale = active.radiusScale * (1 + 0.28 * value);
+        this._writeRecord(
+          active,
+          active.position.x + liftDir.x * lift,
+          active.position.y + liftDir.y * lift,
+          active.position.z + liftDir.z * lift,
+          scale,
+          value
+        );
+      } else {
+        this._writeRecord(active, active.position.x, active.position.y, active.position.z, 0, 0);
+      }
+    }
+    for (let i = 1; i < this._hoverRecords.length; i += 1) {
+      const entry = this._hoverRecords[i];
+      const rec = entry.rec;
+      if (!rec) continue;
+      if (!this._agentEnabled(rec.agent)) {
+        this._writeRecord(rec, rec.position.x, rec.position.y, rec.position.z, 0, 0);
+        continue;
+      }
+      const amount = 0.12 * value * entry.weight;
+      this._writeRecord(
+        rec,
+        rec.position.x + entry.dir.x * amount,
+        rec.position.y + entry.dir.y * amount,
+        rec.position.z + entry.dir.z * amount,
+        rec.radiusScale,
+        0
+      );
+    }
+    this._hoverApplied = true;
   }
 
   raycast(raycaster) {
@@ -495,8 +886,44 @@ export class MemoryField {
     this._rebuildInstances();
   }
 
-  update(time) {
+  update(time, dt, camera) {
     this.material.uniforms.uTime.value = time;
+    if (camera) this._camera = camera;
+    let delta = dt;
+    if (delta === undefined || delta === null) {
+      if (this._lastUpdateTime === null) {
+        delta = 0;
+      } else {
+        delta = Math.min(0.05, Math.max(0, time - this._lastUpdateTime));
+      }
+    }
+    this._lastUpdateTime = time;
+    if (delta > 0) {
+      const activeRec = this._hoverActiveIndex >= 0 ? this.records[this._hoverActiveIndex] : null;
+      const target = activeRec && this._agentEnabled(activeRec.agent) ? 1 : 0;
+      const omega = 18;
+      const x = this._springValue - target;
+      const exp = Math.exp(-omega * delta);
+      const temp = (this._springVel + omega * x) * delta;
+      this._springVel = (this._springVel - omega * temp) * exp;
+      this._springValue = target + (x + temp) * exp;
+      if (target === 0 && Math.abs(this._springValue) < 0.0005) {
+        this._springValue = 0;
+        this._springVel = 0;
+      }
+      this.hoverSpring.lift = this._springValue * 0.35;
+      this.hoverSpring.scaleBoost = this._springValue * 0.28;
+      this.hoverSpring.vel = this._springVel;
+
+      const focusTarget = this.focusSelection ? 0.55 : 0;
+      const focusRate = 1 - Math.exp(-10 * delta);
+      this.focusDim += (focusTarget - this.focusDim) * focusRate;
+      if (Math.abs(this.focusDim - focusTarget) < 0.001) this.focusDim = focusTarget;
+    }
+    this.material.uniforms.uFocusDim.value = this.focusDim;
+    if (this._springValue > 0 || this._hoverApplied) {
+      this._applyHoverToInstances();
+    }
   }
 
   dispose() {
@@ -505,5 +932,6 @@ export class MemoryField {
       bucket.geometry.dispose();
     }
     this.material.dispose();
+    this.matCapLut.dispose();
   }
 }

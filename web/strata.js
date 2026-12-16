@@ -13,6 +13,292 @@ import { MemoryField } from './memory-field.js';
 
 CameraControls.install({ THREE });
 
+// ---- inline addon equivalents -------------------------------------------
+// The repo serves web/ as its own root and web/vendor/addons does not ship
+// objects/Reflector.js or environments/RoomEnvironment.js. These inline
+// equivalents mirror those three/addons APIs so the museum pass stays self-
+// contained and the module loads without 404s.
+class RoomEnvironment extends THREE.Scene {
+  constructor() {
+    super();
+    this.name = 'RoomEnvironment';
+    this.position.y = -3.5;
+    const geometry = new THREE.BoxGeometry();
+    geometry.deleteAttribute('uv');
+    const roomMaterial = new THREE.MeshStandardMaterial({ side: THREE.BackSide });
+    const boxMaterial = new THREE.MeshStandardMaterial();
+    const mainLight = new THREE.PointLight(0xffffff, 900, 28, 2);
+    mainLight.position.set(0.418, 16.199, 0.3);
+    this.add(mainLight);
+    const room = new THREE.Mesh(geometry, roomMaterial);
+    room.position.set(-0.757, 13.219, 0.717);
+    room.scale.set(31.713, 28.305, 28.591);
+    this.add(room);
+
+    const boxTransforms = [
+      [-10.906, 2.009, 1.846, 0, -0.195, 0, 2.328, 7.905, 4.651],
+      [-5.607, -0.754, -0.758, 0, 0.994, 0, 1.97, 1.534, 3.955],
+      [6.167, 0.857, 7.803, 0, 0.561, 0, 3.927, 6.285, 3.687],
+      [-2.017, 0.018, 6.124, 0, 0.333, 0, 2.002, 4.566, 2.064],
+      [2.291, -0.756, -2.621, 0, -0.286, 0, 1.546, 1.552, 1.496],
+      [-2.193, -0.369, -5.547, 0, 0.516, 0, 3.875, 3.487, 2.986]
+    ];
+    const boxes = new THREE.InstancedMesh(geometry, boxMaterial, boxTransforms.length);
+    const transform = new THREE.Object3D();
+    boxTransforms.forEach((t, i) => {
+      transform.position.set(t[0], t[1], t[2]);
+      transform.rotation.set(t[3], t[4], t[5]);
+      transform.scale.set(t[6], t[7], t[8]);
+      transform.updateMatrix();
+      boxes.setMatrixAt(i, transform.matrix);
+    });
+    this.add(boxes);
+
+    const areaMaterial = (intensity) => new THREE.MeshLambertMaterial({
+      color: 0x000000, emissive: 0xffffff, emissiveIntensity: intensity
+    });
+    const areaLights = [
+      [-16.116, 14.37, 8.208, 0.1, 2.428, 2.739, 50],
+      [-16.109, 18.021, -8.207, 0.1, 2.425, 2.751, 50],
+      [14.904, 12.198, -1.832, 0.15, 4.265, 6.331, 17],
+      [-0.462, 8.89, 14.52, 4.38, 5.441, 0.088, 43],
+      [3.235, 11.486, -12.541, 2.5, 2.0, 0.1, 20],
+      [0.0, 20.0, 0.0, 1.0, 0.1, 1.0, 100]
+    ];
+    for (const l of areaLights) {
+      const mesh = new THREE.Mesh(geometry, areaMaterial(l[6]));
+      mesh.position.set(l[0], l[1], l[2]);
+      mesh.scale.set(l[3], l[4], l[5]);
+      this.add(mesh);
+    }
+  }
+
+  dispose() {
+    const resources = new Set();
+    this.traverse((object) => {
+      if (object.isMesh) {
+        resources.add(object.geometry);
+        resources.add(object.material);
+      }
+    });
+    for (const resource of resources) resource.dispose();
+  }
+}
+
+class Reflector extends THREE.Mesh {
+  constructor(geometry, options = {}) {
+    super(geometry);
+    this.isReflector = true;
+    this.type = 'Reflector';
+    this.forceUpdate = false;
+    this._reflectionCameras = new WeakMap();
+
+    const scope = this;
+    const color = options.color !== undefined ? new THREE.Color(options.color) : new THREE.Color(0x7f7f7f);
+    const textureWidth = options.textureWidth || 512;
+    const textureHeight = options.textureHeight || 512;
+    const clipBias = options.clipBias || 0;
+    const shader = options.shader || Reflector.ReflectorShader;
+    const multisample = options.multisample !== undefined ? options.multisample : 4;
+
+    const reflectorPlane = new THREE.Plane();
+    const normal = new THREE.Vector3();
+    const reflectorWorldPosition = new THREE.Vector3();
+    const cameraWorldPosition = new THREE.Vector3();
+    const rotationMatrix = new THREE.Matrix4();
+    const lookAtPosition = new THREE.Vector3(0, 0, -1);
+    const clipPlane = new THREE.Vector4();
+    const view = new THREE.Vector3();
+    const target = new THREE.Vector3();
+    const q = new THREE.Vector4();
+    const textureMatrix = new THREE.Matrix4();
+    const renderTarget = new THREE.WebGLRenderTarget(textureWidth, textureHeight, {
+      samples: multisample,
+      type: THREE.HalfFloatType
+    });
+
+    const material = new THREE.ShaderMaterial({
+      name: shader.name !== undefined ? shader.name : 'unspecified',
+      uniforms: THREE.UniformsUtils.clone(shader.uniforms),
+      fragmentShader: shader.fragmentShader,
+      vertexShader: shader.vertexShader
+    });
+    material.uniforms.tDiffuse.value = renderTarget.texture;
+    material.uniforms.color.value = color;
+    material.uniforms.textureMatrix.value = textureMatrix;
+    this.material = material;
+
+    this.onBeforeRender = function (renderer, scene, camera) {
+      const reflectionCamera = scope.getReflectionCamera(camera);
+      reflectorWorldPosition.setFromMatrixPosition(scope.matrixWorld);
+      cameraWorldPosition.setFromMatrixPosition(camera.matrixWorld);
+      rotationMatrix.extractRotation(scope.matrixWorld);
+      normal.set(0, 0, 1);
+      normal.applyMatrix4(rotationMatrix);
+      view.subVectors(reflectorWorldPosition, cameraWorldPosition);
+      if (view.dot(normal) > 0 && scope.forceUpdate === false) return;
+      view.reflect(normal).negate();
+      view.add(reflectorWorldPosition);
+      rotationMatrix.extractRotation(camera.matrixWorld);
+      lookAtPosition.set(0, 0, -1);
+      lookAtPosition.applyMatrix4(rotationMatrix);
+      lookAtPosition.add(cameraWorldPosition);
+      target.subVectors(reflectorWorldPosition, lookAtPosition);
+      target.reflect(normal).negate();
+      target.add(reflectorWorldPosition);
+      reflectionCamera.position.copy(view);
+      reflectionCamera.up.set(0, 1, 0);
+      reflectionCamera.up.applyMatrix4(rotationMatrix);
+      reflectionCamera.up.reflect(normal);
+      reflectionCamera.lookAt(target);
+      reflectionCamera.far = camera.far;
+      reflectionCamera.updateMatrixWorld();
+      reflectionCamera.projectionMatrix.copy(camera.projectionMatrix);
+      reflectionCamera.projectionMatrix.elements[8] *= -1;
+      reflectionCamera.projectionMatrix.elements[12] *= -1;
+      textureMatrix.set(
+        0.5, 0.0, 0.0, 0.5,
+        0.0, 0.5, 0.0, 0.5,
+        0.0, 0.0, 0.5, 0.5,
+        0.0, 0.0, 0.0, 1.0
+      );
+      textureMatrix.multiply(reflectionCamera.projectionMatrix);
+      textureMatrix.multiply(reflectionCamera.matrixWorldInverse);
+      textureMatrix.multiply(scope.matrixWorld);
+      reflectorPlane.setFromNormalAndCoplanarPoint(normal, reflectorWorldPosition);
+      reflectorPlane.applyMatrix4(reflectionCamera.matrixWorldInverse);
+      clipPlane.set(reflectorPlane.normal.x, reflectorPlane.normal.y, reflectorPlane.normal.z, reflectorPlane.constant);
+      const projectionMatrix = reflectionCamera.projectionMatrix;
+      if (reflectionCamera.isOrthographicCamera) {
+        q.x = (Math.sign(clipPlane.x) + projectionMatrix.elements[8]) / projectionMatrix.elements[0];
+        q.y = (Math.sign(clipPlane.y) + projectionMatrix.elements[9]) / projectionMatrix.elements[5];
+        q.z = -camera.far;
+        q.w = 1.0;
+      } else {
+        q.x = (Math.sign(clipPlane.x) + projectionMatrix.elements[8]) / projectionMatrix.elements[0];
+        q.y = (Math.sign(clipPlane.y) + projectionMatrix.elements[9]) / projectionMatrix.elements[5];
+        q.z = -1.0;
+        q.w = (1.0 + projectionMatrix.elements[10]) / projectionMatrix.elements[14];
+      }
+      clipPlane.multiplyScalar(2.0 / clipPlane.dot(q));
+      projectionMatrix.elements[2] = clipPlane.x;
+      projectionMatrix.elements[6] = clipPlane.y;
+      if (reflectionCamera.isOrthographicCamera) {
+        projectionMatrix.elements[10] = clipPlane.z - clipBias;
+        projectionMatrix.elements[14] = clipPlane.w - 1.0;
+      } else {
+        projectionMatrix.elements[10] = clipPlane.z + 1.0 - clipBias;
+        projectionMatrix.elements[14] = clipPlane.w;
+      }
+      scope.visible = false;
+      const currentRenderTarget = renderer.getRenderTarget();
+      const currentXrEnabled = renderer.xr.enabled;
+      const currentShadowAutoUpdate = renderer.shadowMap.autoUpdate;
+      renderer.xr.enabled = false;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.setRenderTarget(renderTarget);
+      renderer.state.buffers.depth.setMask(true);
+      if (renderer.autoClear === false) renderer.clear();
+      renderer.render(scene, reflectionCamera);
+      renderer.xr.enabled = currentXrEnabled;
+      renderer.shadowMap.autoUpdate = currentShadowAutoUpdate;
+      renderer.setRenderTarget(currentRenderTarget);
+      const viewport = camera.viewport;
+      if (viewport !== undefined) renderer.state.viewport(viewport);
+      scope.visible = true;
+      scope.forceUpdate = false;
+    };
+
+    this.getRenderTarget = () => renderTarget;
+    this.dispose = () => {
+      renderTarget.dispose();
+      material.dispose();
+    };
+    this.getReflectionCamera = (camera) => {
+      let reflectionCamera = this._reflectionCameras.get(camera);
+      if (reflectionCamera === undefined) {
+        reflectionCamera = camera.clone();
+        // Dense memory marbles live on layer 1 and are deliberately absent
+        // from the floor reflection pass; only structural museum geometry reflects.
+        reflectionCamera.layers.disable(1);
+        this._reflectionCameras.set(camera, reflectionCamera);
+      }
+      return reflectionCamera;
+    };
+  }
+}
+
+Reflector.ReflectorShader = {
+  name: 'ReflectorShader',
+  uniforms: {
+    color: { value: null },
+    tDiffuse: { value: null },
+    textureMatrix: { value: null }
+  },
+  vertexShader: /* glsl */`
+    uniform mat4 textureMatrix;
+    varying vec4 vUv;
+    void main() {
+      vUv = textureMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 color;
+    uniform sampler2D tDiffuse;
+    varying vec4 vUv;
+    float blendOverlay(float base, float blend) {
+      return (base < 0.5 ? (2.0 * base * blend) : (1.0 - 2.0 * (1.0 - base) * (1.0 - blend)));
+    }
+    vec3 blendOverlay(vec3 base, vec3 blend) {
+      return vec3(blendOverlay(base.r, blend.r), blendOverlay(base.g, blend.g), blendOverlay(base.b, blend.b));
+    }
+    void main() {
+      vec4 base = texture2DProj(tDiffuse, vUv);
+      gl_FragColor = vec4(blendOverlay(base.rgb, color), 1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+};
+
+const OBSIDIAN_REFLECTOR_SHADER = {
+  name: 'ObsidianReflectorShader',
+  uniforms: {
+    color: { value: null },
+    tDiffuse: { value: null },
+    textureMatrix: { value: null },
+    uOpacity: { value: 0.5 },
+    uRadius: { value: 47 }
+  },
+  vertexShader: /* glsl */`
+    uniform mat4 textureMatrix;
+    varying vec4 vUv;
+    varying vec2 vLocal;
+    void main() {
+      vLocal = position.xy;
+      vUv = textureMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 color;
+    uniform sampler2D tDiffuse;
+    uniform float uOpacity;
+    uniform float uRadius;
+    varying vec4 vUv;
+    varying vec2 vLocal;
+    void main() {
+      vec4 base = texture2DProj(tDiffuse, vUv);
+      // Dark obsidian tint, normalized so the reflection stays legible but restrained.
+      vec3 tint = color / max(max(color.r, color.g), max(color.b, 1e-4));
+      vec3 refl = base.rgb * (0.18 + 0.42 * tint);
+      float r = length(vLocal) / max(uRadius, 1e-4);
+      float radial = 1.0 - smoothstep(0.12, 0.96, r);
+      float alpha = clamp(uOpacity * radial, 0.0, 1.0);
+      gl_FragColor = vec4(refl, alpha);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+};
+
 const params = new URLSearchParams(location.search);
 const staticMode = params.get('static') === '1';
 
@@ -32,6 +318,166 @@ const SURFACE_Y = 30;   // "now"
 const DOME_H = 52;      // vault height above the surface
 const CAM_THETA = Math.PI / 4;           // camera sits at +x,+z
 const WEDGE = THREE.MathUtils.degToRad(105); // cutaway facing the camera
+
+// ---- analytic shader sources (zero raymarch loops, zero shadow maps) -----
+const PEDESTAL_POOL_MAX = 16;
+
+const SHADER_NOISE = `
+  float hash21(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+  }
+  float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+      mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+      u.y
+    );
+  }
+  float fbm(vec2 p) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 4; i++) {
+      v += a * vnoise(p);
+      p = p * 2.03 + vec2(1.7, 9.2);
+      a *= 0.5;
+    }
+    return v;
+  }
+`;
+
+const WALL_VERT = `
+  varying vec2 vUv;
+  varying vec3 vWorldPos;
+  varying vec3 vWorldNormal;
+  void main() {
+    vUv = uv;
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vWorldNormal = normalize(mat3(modelMatrix) * normal);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const WALL_FRAG = `
+  uniform vec3 uColor;
+  uniform float uGlow;
+  uniform float uOpacity;
+  uniform float uSeed;
+  uniform float uTime;
+  uniform float uSurfaceY;
+  uniform float uFloorY;
+  varying vec2 vUv;
+  varying vec3 vWorldPos;
+  varying vec3 vWorldNormal;
+  ${SHADER_NOISE}
+  void main() {
+    // Domain-warped FBM geological bands: fbm(p + fbm(p)).
+    vec2 p = vec2(vUv.x * 14.0 + uSeed, vUv.y * 3.2 + uSeed * 0.7);
+    float warp = fbm(p * 0.65 + vec2(uTime * 0.02, 0.0));
+    float bands = fbm(p + vec2(warp * 1.8, warp * 0.9));
+    float strata = sin(vUv.y * 14.0 + warp * 5.0) * 0.5 + 0.5;
+    float geological = mix(bands, strata, 0.45);
+    // Smooth twilight depth darkening from surface to floor.
+    float depth = clamp((uSurfaceY - vWorldPos.y) / max(1.0, uSurfaceY - uFloorY), 0.0, 1.0);
+    vec3 twilight = mix(vec3(1.0), vec3(0.44, 0.40, 0.46), smoothstep(0.0, 1.0, depth));
+    // Smoked dark bronze-obsidian: mute wall/rim brightness ~60%.
+    vec3 smoked = mix(uColor, vec3(0.12, 0.09, 0.07), 0.55) * 0.40;
+    vec3 base = smoked * (0.42 + 0.58 * geological) * twilight;
+    vec3 N = normalize(vWorldNormal);
+    float up = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    base += smoked * up * 0.08 * (1.0 - depth * 0.5);
+    vec3 glow = smoked * (0.18 + 0.55 * uGlow) * (0.35 + 0.65 * geological) * twilight;
+    vec3 col = base + glow;
+    float alpha = uOpacity * (0.78 + 0.22 * geological) * 0.85;
+    gl_FragColor = vec4(col, alpha);
+  }
+`;
+
+const FLOOR_VERT = `
+  varying vec3 vWorldPos;
+  varying vec3 vWorldNormal;
+  void main() {
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vWorldNormal = normalize(mat3(modelMatrix) * normal);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const FLOOR_FRAG = `
+  uniform vec3 uBaseColor;
+  uniform float uF0;
+  uniform vec4 uPedestals[${PEDESTAL_POOL_MAX}];
+  uniform vec3 uHoverPos;
+  uniform float uHoverActive;
+  varying vec3 vWorldPos;
+  varying vec3 vWorldNormal;
+  void main() {
+    vec3 N = normalize(vWorldNormal);
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    float NdotV = clamp(dot(N, V), 0.0, 1.0);
+    // Grazing Schlick Fresnel sheen.
+    float fresnel = uF0 + (1.0 - uF0) * pow(1.0 - NdotV, 5.0);
+    float r = length(vWorldPos.xz);
+    vec3 base = uBaseColor * (0.85 + 0.15 * smoothstep(0.0, 46.0, r));
+    // Closed-form SDF contact AO + warm emissive bounce pools around Core Memory pedestals.
+    float ao = 1.0;
+    vec3 bounce = vec3(0.0);
+    for (int i = 0; i < ${PEDESTAL_POOL_MAX}; i++) {
+      vec4 ped = uPedestals[i];
+      float hd = max(length(vWorldPos.xz - ped.xz) - ped.w, 0.0);
+      float vy = (vWorldPos.y - ped.y) * 0.22;
+      float d = length(vec2(hd, vy));
+      ao *= smoothstep(0.0, 0.85, d);
+      bounce += vec3(1.0, 0.80, 0.42) * exp(-d * 1.35) * 0.5;
+    }
+    vec3 col = base * mix(0.42, 1.0, ao);
+    col += bounce;
+    // Dynamic warm amber SDF hover pool beneath the hovered marble/spire.
+    float hoverDist = length(vWorldPos.xz - uHoverPos.xz);
+    float hoverPool = exp(-hoverDist * 1.05) * 0.62 + smoothstep(3.6, 0.0, hoverDist) * 0.30;
+    col += vec3(1.0, 0.72, 0.34) * hoverPool * uHoverActive;
+    vec3 sheenColor = mix(vec3(0.45, 0.55, 0.78), vec3(1.0, 0.78, 0.45), 0.55);
+    col += sheenColor * fresnel * (0.18 + 0.12 * smoothstep(0.0, 30.0, r));
+    float ring = smoothstep(0.985, 1.0, sin(r * 2.2) * 0.5 + 0.5);
+    col += vec3(0.05, 0.045, 0.04) * ring * 0.25;
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
+const SHAFT_VERT = `
+  varying vec2 vUv;
+  varying vec3 vWorldPos;
+  varying vec3 vWorldNormal;
+  void main() {
+    vUv = uv;
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vWorldNormal = normalize(mat3(modelMatrix) * normal);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const SHAFT_FRAG = `
+  uniform vec3 uColor;
+  uniform float uIntensity;
+  uniform float uTime;
+  varying vec2 vUv;
+  varying vec3 vWorldPos;
+  varying vec3 vWorldNormal;
+  void main() {
+    vec3 N = normalize(vWorldNormal);
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    float ndv = abs(dot(N, V));
+    // Feathered beam: pow(ndv,4) edge fade + top/bottom UV fade, alpha <= 0.14.
+    float edgeFade = pow(ndv, 4.0);
+    float ends = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.45, vUv.y);
+    float dust = 0.86 + 0.14 * sin(vWorldPos.x * 0.45 + uTime * 0.25) * cos(vWorldPos.z * 0.40 - uTime * 0.20);
+    float alpha = clamp(edgeFade * ends * dust * uIntensity, 0.0, 0.14);
+    gl_FragColor = vec4(uColor, alpha);
+  }
+`;
 
 function hash01(text, salt = 0) {
   let h = 2166136261 ^ salt;
@@ -101,6 +547,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   let top = SURFACE_Y;
   for (const b of BANDS) { b.top = top; b.bottom = top - b.h; top = b.bottom; b.count = 0; }
   const FLOOR_Y = top;
+  const FLOOR_CLEARANCE = FLOOR_Y + 1.5;
   const maxAge = Math.max(...nodes.map((n) => (now - n.start) / 86400)) + 1;
   BANDS[BANDS.length - 1].toDays = maxAge;
   function bandIndex(t) {
@@ -120,17 +567,31 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   // ---- renderer / scene ---------------------------------------------------
   const container = providedContainer || document.getElementById('scene');
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+  // Vega iGPU budget: cap HiDPI fragments before bloom/postprocessing multiplies them.
+  const maxPixelRatio = Math.min(devicePixelRatio || 1, 1.35);
+  renderer.setPixelRatio(maxPixelRatio);
   renderer.setSize(innerWidth, innerHeight);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.05;
+  renderer.toneMappingExposure = 0.95;
   container.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color('#07080d');
-  scene.fog = new THREE.FogExp2('#07080d', 0.0055);
+  scene.background = new THREE.Color('#070709');
+  scene.fog = new THREE.FogExp2('#070709', 0.0055);
+  const shaderTime = { value: 0 };
+
+  // Subtle image-based specular rim from a low-intensity PMREM room.
+  const pmremGenerator = new THREE.PMREMGenerator(renderer);
+  const roomEnvironment = new RoomEnvironment();
+  const environmentRT = pmremGenerator.fromScene(roomEnvironment, 0.04);
+  scene.environment = environmentRT.texture;
+  scene.environmentIntensity = 0.25;
+  roomEnvironment.dispose();
+  pmremGenerator.dispose();
 
   const camera = new THREE.PerspectiveCamera(48, innerWidth / innerHeight, 0.1, 800);
+  // Main camera renders memory marbles (layer 1); the reflector's virtual camera does not.
+  camera.layers.enable(1);
   camera.position.set(Math.sin(CAM_THETA) * 92, 66, Math.cos(CAM_THETA) * 92);
 
   // ---- navigation: camera-controls (Google Earth model) ------------------
@@ -146,13 +607,15 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   //   double-click orb/spire/layer = fly to it
   const controls = new CameraControls(camera, renderer.domElement);
   controls.zoomToCursor = true;             // THE google earth gesture
-  controls.smoothTime = 0.32;               // cinematic inertia on release
-  controls.draggingSmoothTime = 0.08;       // responsive while dragging
+  controls.smoothTime = 0.35;               // heavier museum-like inertia
+  controls.draggingSmoothTime = 0.18;       // weighted drag without lag
   controls.dampingFactor = 0.06;
   controls.minDistance = 1.2;
   controls.maxDistance = 260;
   controls.azimuthRotateSpeed = 0.5;
   controls.polarRotateSpeed = 0.5;
+  controls.minPolarAngle = 0;
+  controls.maxPolarAngle = Math.PI * 0.485; // never orbit beneath the floor plane
 
   // time-depth: vertical position ↔ time. The camera's altitude within the
   // crater is the dominant navigation axis. We expose a helper and keep the
@@ -161,7 +624,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   // X/Z reaches past the survey orbit (r=92) so the survey framing is the
   // designed one instead of a boundary-clamped fallback.
   controls.setBoundary(new THREE.Box3(
-    new THREE.Vector3(-96, FLOOR_Y + 1.5, -96),
+    new THREE.Vector3(-96, FLOOR_CLEARANCE, -96),
     new THREE.Vector3(96, SURFACE_Y + DOME_H + 4, 96)
   ));
 
@@ -171,6 +634,23 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     0, 18, 0,
     false
   );
+
+  const _floorTarget = new THREE.Vector3();
+  function enforceFloorClearance() {
+    controls.getTarget(_floorTarget, false);
+    const targetBelow = _floorTarget.y < FLOOR_CLEARANCE;
+    const cameraBelow = camera.position.y < FLOOR_CLEARANCE;
+    if (!targetBelow && !cameraBelow) return;
+    controls.setLookAt(
+      camera.position.x,
+      Math.max(camera.position.y, FLOOR_CLEARANCE),
+      camera.position.z,
+      _floorTarget.x,
+      Math.max(_floorTarget.y, FLOOR_CLEARANCE),
+      _floorTarget.z,
+      false
+    );
+  }
 
   // The studio reports depth through the onDepth callback; the legacy
   // crosshair/fps-hint/depth-readout DOM no longer exists (strata.html is a
@@ -226,15 +706,19 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     const color = new THREE.Color(b.hex);
     const wall = new THREE.Mesh(
       new THREE.CylinderGeometry(R, R * 1.008, b.h - 0.16, 128, 6, true, thetaStart, thetaLength),
-      new THREE.MeshStandardMaterial({
-        map: rockTexture(b.hex, i),
-        color: '#f2c88c',
-        emissive: color,
-        emissiveIntensity: 0.06 + glow * 0.14,
-        roughness: 0.42,
-        metalness: 0.08,
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: color.clone() },
+          uGlow: { value: glow },
+          uOpacity: { value: 0.20 + glow * 0.14 },
+          uSeed: { value: i * 13.7 },
+          uTime: shaderTime,
+          uSurfaceY: { value: SURFACE_Y },
+          uFloorY: { value: FLOOR_Y }
+        },
+        vertexShader: WALL_VERT,
+        fragmentShader: WALL_FRAG,
         transparent: true,
-        opacity: 0.24 + glow * 0.22,
         side: THREE.DoubleSide,
         depthWrite: false
       })
@@ -246,13 +730,13 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     const ledge = new THREE.Mesh(
       new THREE.RingGeometry(R - 0.55, R + 0.15, 128, 1, thetaStart, thetaLength),
       new THREE.MeshStandardMaterial({
-        color: '#2c1f14',
-        emissive: color,
-        emissiveIntensity: 0.05 + glow * 0.08,
-        roughness: 0.55,
-        metalness: 0.25,
+        color: '#18130f',
+        emissive: color.clone().multiplyScalar(0.45),
+        emissiveIntensity: 0.025 + glow * 0.035,
+        roughness: 0.62,
+        metalness: 0.2,
         transparent: true,
-        opacity: 0.58,
+        opacity: 0.46,
         side: THREE.DoubleSide
       })
     );
@@ -264,12 +748,12 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     const shadowSeam = new THREE.Mesh(
       new THREE.CylinderGeometry(R + 0.04, R + 0.04, 0.14, 128, 1, true, thetaStart, thetaLength),
       new THREE.MeshStandardMaterial({
-        color: '#140c06',
-        emissive: '#261408',
-        emissiveIntensity: 0.12,
-        roughness: 0.7,
+        color: '#0d0906',
+        emissive: '#1a0e06',
+        emissiveIntensity: 0.06,
+        roughness: 0.72,
         transparent: true,
-        opacity: 0.78,
+        opacity: 0.64,
         side: THREE.DoubleSide
       })
     );
@@ -284,14 +768,14 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     }
     const seam = new THREE.Line(
       new THREE.BufferGeometry().setFromPoints(pts),
-      new THREE.LineBasicMaterial({ color: color.clone().multiplyScalar(0.45 + glow * 0.45), transparent: true, opacity: 0.38 })
+      new THREE.LineBasicMaterial({ color: color.clone().multiplyScalar((0.45 + glow * 0.45) * 0.42), transparent: true, opacity: 0.22 })
     );
     scene.add(seam);
 
     // Faint horizontal sediment plane through the interior.
     const plane = new THREE.Mesh(
       new THREE.CircleGeometry(R - 0.6, 96, thetaStart, thetaLength),
-      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.018 + glow * 0.024, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.007 + glow * 0.010, side: THREE.DoubleSide, depthWrite: false })
     );
     plane.rotation.x = -Math.PI / 2;
     plane.rotation.z = 0;
@@ -300,18 +784,62 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
 
     // Layer label on the cut face.
     const lab = textSprite(b.label, `#${color.clone().lerp(new THREE.Color('#ffffff'), 0.35).getHexString()}`, 0.52 + glow * 0.2);
+    lab.material.opacity = 0.55;
     const th = thetaStart - 0.05;
     lab.position.set(Math.sin(th) * (R - 3), b.top - b.h / 2, Math.cos(th) * (R - 3));
     scene.add(lab);
   });
 
+  const pedestalPools = [];
+  const hoverFloorPos = new THREE.Vector3(0, FLOOR_Y, 0);
+  let hoverFloorTarget = 0;
+  let hoverFloorActive = 0;
   const floor = new THREE.Mesh(
     new THREE.CircleGeometry(R * 1.02, 96),
-    new THREE.MeshStandardMaterial({ color: '#141218', roughness: 1 })
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uBaseColor: { value: new THREE.Color('#0b0b10') },
+        uF0: { value: 0.05 },
+        uPedestals: {
+          value: Array.from({ length: PEDESTAL_POOL_MAX }, () => new THREE.Vector4(9999, 0, 9999, 0.001))
+        },
+        uHoverPos: { value: new THREE.Vector3(0, FLOOR_Y, 0) },
+        uHoverActive: { value: 0 }
+      },
+      vertexShader: FLOOR_VERT,
+      fragmentShader: FLOOR_FRAG
+    })
   );
   floor.rotation.x = -Math.PI / 2;
   floor.position.y = FLOOR_Y;
   scene.add(floor);
+
+  function updateHoverFloor(dt) {
+    const rate = 1 - Math.exp(-Math.max(0, dt) * 12);
+    hoverFloorActive += (hoverFloorTarget - hoverFloorActive) * rate;
+    if (hoverFloorTarget === 0 && hoverFloorActive < 0.001) hoverFloorActive = 0;
+    floor.material.uniforms.uHoverPos.value.copy(hoverFloorPos);
+    floor.material.uniforms.uHoverActive.value = hoverFloorActive;
+  }
+
+  // 0.25x-resolution planar reflector disk over the obsidian floor, with a
+  // subtle radial opacity fade so reflections dissolve into the dark slate.
+  const reflector = new Reflector(new THREE.CircleGeometry(R * 1.02, 96), {
+    clipBias: 0.003,
+    textureWidth: Math.max(1, Math.floor(innerWidth * 0.25)),
+    textureHeight: Math.max(1, Math.floor(innerHeight * 0.25)),
+    color: 0x16161c,
+    multisample: 0,
+    shader: OBSIDIAN_REFLECTOR_SHADER
+  });
+  reflector.material.uniforms.uOpacity.value = 0.38;
+  reflector.material.uniforms.uRadius.value = R * 1.02;
+  reflector.material.transparent = true;
+  reflector.material.depthWrite = false;
+  reflector.rotation.x = -Math.PI / 2;
+  reflector.position.y = FLOOR_Y + 0.02;
+  reflector.renderOrder = 1;
+  scene.add(reflector);
 
   // ---- scars: quiet stretches longer than 7 days --------------------------
   const starts = [...new Set(nodes.map((n) => n.start))].sort((a, b) => a - b);
@@ -345,6 +873,9 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     hash01,
     colorMode
   });
+  // Keep the dense instanced marble field out of the planar reflection pass.
+  // Main camera has layer 1 enabled; the reflector virtual camera leaves it disabled.
+  for (const bucket of memoryField.buckets) bucket.mesh.layers.set(1);
   const pos = memoryField.positions;
   const sessionHighlight = new SessionHighlight(scene);
 
@@ -353,7 +884,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     new THREE.TorusGeometry(R - 1.2, 0.55, 12, 220),
     new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffc65c'), toneMapped: false })
   );
-  river.material.color.setRGB(0.79, 0.40, 0.09);
+  river.material.color.setRGB(0.18, 0.09, 0.02);
   river.rotation.x = Math.PI / 2;
   river.position.y = SURFACE_Y + 0.4;
   scene.add(river);
@@ -366,7 +897,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   const sparkGeo = new THREE.BufferGeometry();
   sparkGeo.setAttribute('position', new THREE.BufferAttribute(sparkPos, 3));
   const sparks = new THREE.Points(sparkGeo, new THREE.PointsMaterial({
-    color: new THREE.Color('#ffe7a8').multiplyScalar(1.6), size: 0.55, transparent: true, opacity: 0.8,
+    color: new THREE.Color('#ffe7a8').multiplyScalar(0.95), size: 0.45, transparent: true, opacity: 0.55,
     blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false
   }));
   scene.add(sparks);
@@ -406,19 +937,20 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   }
   const spireMeshes = [];
   const pedestalMat = new THREE.MeshStandardMaterial({
-    color: '#f5c978', emissive: '#b87a24', emissiveIntensity: 0.35,
-    roughness: 0.22, metalness: 0.18, transparent: true, opacity: 0.38,
+    color: '#f0bd68', emissive: '#d98f2e', emissiveIntensity: 0.95,
+    roughness: 0.24, metalness: 0.18, transparent: true, opacity: 0.44,
     depthWrite: false, flatShading: true
   });
   const innerCoreMat = new THREE.MeshStandardMaterial({
-    color: '#ffd27a', emissive: '#e09a38', emissiveIntensity: 0.55,
-    roughness: 0.35, transparent: true, opacity: 0.45, depthWrite: false
+    color: '#ffd98a', emissive: '#ffb347', emissiveIntensity: 1.35,
+    roughness: 0.3, transparent: true, opacity: 0.56, depthWrite: false
   });
   const baseRingMat = new THREE.MeshStandardMaterial({
-    color: '#4d351b', emissive: '#8f5d22', emissiveIntensity: 0.22,
-    roughness: 0.45, metalness: 0.3, transparent: true, opacity: 0.65
+    color: '#3a2814', emissive: '#8f5d22', emissiveIntensity: 0.26,
+    roughness: 0.5, metalness: 0.3, transparent: true, opacity: 0.55
   });
   const clusterTargets = new Map();
+  const clusterLabels = [];
   clusters.forEach((c) => {
     const clusterKey = String(c.id);
     const id = Number(clusterKey.replace(/^idea:/, ''));
@@ -477,12 +1009,24 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     g.userData = { cluster: c, count: ts.length, from: p10, to: p95, target, lifecycle };
     targetInfo.userData = g.userData;
     scene.add(g);
+    pedestalPools.push({ x, y: yBot, z, rad: rad * 1.5, count: ts.length });
     spireMeshes.push(shaft, tip);
     shaft.userData = tip.userData = g.userData;
     const lab = textSprite(c.label, '#ffe6b0', 0.72);
     lab.position.set(x, yBot + h + rad * 2.0 + 1.4, z);
+    lab.visible = false;
     scene.add(lab);
+    clusterLabels.push({ sprite: lab, target, key: clusterKey });
   });
+
+  // Feed the largest Core Memory pedestals into the floor's closed-form SDF pools.
+  pedestalPools.sort((a, b) => b.count - a.count);
+  const pedUniform = floor.material.uniforms.uPedestals.value;
+  const pedCount = Math.min(PEDESTAL_POOL_MAX, pedestalPools.length);
+  for (let i = 0; i < pedCount; i += 1) {
+    const p = pedestalPools[i];
+    pedUniform[i].set(p.x, p.y, p.z, p.rad);
+  }
 
   // ---- agent spheres, threaded to this week's work -----------------------
   const agentCentroid = {};
@@ -497,24 +1041,26 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     const ax = Math.sin(ang) * 22; const az = Math.cos(ang) * 22;
     const ay = SURFACE_Y + 15 + idx * 3.2;
     const hex = AGENT_HEX[agent] || '#ffffff';
+    const dimHex = new THREE.Color(hex).multiplyScalar(0.5);
     const shell = new THREE.Mesh(
       new THREE.SphereGeometry(3.2, 32, 24),
-      new THREE.MeshStandardMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.35, transparent: true, opacity: 0.22, roughness: 0.1, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.MeshStandardMaterial({ color: dimHex, emissive: dimHex, emissiveIntensity: 0.16, transparent: true, opacity: 0.22, roughness: 0.1, side: THREE.DoubleSide, depthWrite: false })
     );
     shell.position.set(ax, ay, az);
     const coreBall = new THREE.Mesh(
       new THREE.SphereGeometry(0.9, 16, 12),
-      new THREE.MeshBasicMaterial({ color: new THREE.Color(hex).multiplyScalar(2.2), toneMapped: false })
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(hex).multiplyScalar(0.85), toneMapped: false })
     );
     coreBall.position.copy(shell.position);
     const halo = new THREE.Mesh(
       new THREE.TorusGeometry(4.1, 0.08, 8, 96),
-      new THREE.MeshBasicMaterial({ color: new THREE.Color(hex).multiplyScalar(1.5), toneMapped: false })
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(hex).multiplyScalar(0.55), transparent: true, opacity: 0.28, toneMapped: false })
     );
     halo.position.copy(shell.position);
     halo.rotation.x = Math.PI / 2.3;
     scene.add(shell, coreBall, halo);
     const lab = textSprite(agent, hex, 0.7, 700);
+    lab.material.opacity = 0.5;
     lab.position.set(ax, ay + 5, az);
     scene.add(lab);
     agentVisuals.set(agent, [shell, coreBall, halo, lab]);
@@ -528,18 +1074,44 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   const threadGeo = new THREE.BufferGeometry();
   threadGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(threadPts), 3));
   scene.add(new THREE.LineSegments(threadGeo, new THREE.LineBasicMaterial({
-    color: '#ffe0a0', transparent: true, opacity: 0.12, blending: THREE.AdditiveBlending, depthWrite: false
+    color: '#9a8a68', transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false
   })));
 
   // ---- atrium beam, dome ribs, oculus, dust -------------------------------
-  const beam = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.45, 0.9, 120, 16, 1, true),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffd98a').multiplyScalar(1.4), transparent: true, opacity: 0.32, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false })
+  // One soft diagonal (~35 deg) feathered beam; no hard vertical cone edges.
+  const shaftSpec = {
+    apex: [2, SURFACE_Y + DOME_H - 1.5, -2],
+    height: 68,
+    radius: 7.5,
+    rot: [0.12, 0, 0.61],
+    color: '#ffd9a0',
+    intensity: 0.10
+  };
+  const shaftGeo = new THREE.ConeGeometry(shaftSpec.radius, shaftSpec.height, 48, 10, true);
+  shaftGeo.translate(0, -shaftSpec.height / 2, 0);
+  const shaftMesh = new THREE.Mesh(
+    shaftGeo,
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: new THREE.Color(shaftSpec.color) },
+        uIntensity: { value: shaftSpec.intensity },
+        uTime: shaderTime
+      },
+      vertexShader: SHAFT_VERT,
+      fragmentShader: SHAFT_FRAG,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false
+    })
   );
-  beam.position.y = FLOOR_Y + 60;
-  scene.add(beam);
+  shaftMesh.position.set(shaftSpec.apex[0], shaftSpec.apex[1], shaftSpec.apex[2]);
+  shaftMesh.rotation.set(shaftSpec.rot[0], shaftSpec.rot[1], shaftSpec.rot[2]);
+  shaftMesh.renderOrder = 2;
+  scene.add(shaftMesh);
 
-  const ribMat = new THREE.LineBasicMaterial({ color: '#5a4a34', transparent: true, opacity: 0.45 });
+  const ribMat = new THREE.LineBasicMaterial({ color: '#3a3026', transparent: true, opacity: 0.22 });
   for (let r = 0; r < 16; r += 1) {
     const th = (r / 16) * Math.PI * 2;
     const pts = [];
@@ -552,7 +1124,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   }
   const oculus = new THREE.Mesh(
     new THREE.TorusGeometry(9, 0.45, 10, 96),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffcf7a').multiplyScalar(1.3), toneMapped: false })
+    new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffcf7a').multiplyScalar(0.55), toneMapped: false })
   );
   oculus.rotation.x = Math.PI / 2;
   oculus.position.y = SURFACE_Y + DOME_H;
@@ -567,22 +1139,73 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   const dustGeo = new THREE.BufferGeometry();
   dustGeo.setAttribute('position', new THREE.BufferAttribute(dust, 3));
   const dustPts = new THREE.Points(dustGeo, new THREE.PointsMaterial({
-    color: '#c9a46a', size: 0.18, transparent: true, opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false
+    color: '#a08a60', size: 0.18, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false
   }));
   scene.add(dustPts);
 
   // ---- bloom --------------------------------------------------------------
   const composer = new EffectComposer(renderer);
+  composer.setPixelRatio(maxPixelRatio);
   composer.addPass(new RenderPass(scene, camera));
-  // half-resolution bloom: visually near-identical for glow, ~4x cheaper blur
-  const bloom = new UnrealBloomPass(new THREE.Vector2(Math.floor(innerWidth / 2), Math.floor(innerHeight / 2)), 0.32, 0.28, 0.88);
+  // Selective soft bloom: only Core pedestals, Shipped Cubes, and highlighted
+  // marbles are pushed over the threshold; walls/rims/routines stay below it.
+  const bloom = new UnrealBloomPass(new THREE.Vector2(Math.floor(innerWidth / 2), Math.floor(innerHeight / 2)), 0.42, 0.65, 0.78);
   composer.addPass(bloom);
   composer.addPass(new OutputPass());
 
   // ---- picking ------------------------------------------------------------
   // Selection flows through the onSelect callback; the unified studio renders
   // all panel chrome. No standalone Strata HUD remains (strata.html redirects).
+  let hoveredClusterKey = null;
+  let hoveredObjectKey = null;
+  let selectedClusterKey = null;
+  let selectedId = null;
+  let selectedKind = null;
+  function resolveClusterLabelKey(raw) {
+    const key = String(raw);
+    if (clusterLabels.some((entry) => entry.key === key)) return key;
+    const alt = key.startsWith('idea:') ? key.slice(5) : `idea:${key}`;
+    return clusterLabels.some((entry) => entry.key === alt) ? alt : key;
+  }
+  function updateClusterLabels() {
+    for (const entry of clusterLabels) {
+      const near = camera.position.distanceTo(entry.target) < 42;
+      entry.sprite.visible = near || entry.key === hoveredClusterKey || entry.key === selectedClusterKey;
+    }
+  }
+  updateClusterLabels();
+
+  function applyFocusSelection(kind, id, position) {
+    if (id === null || id === undefined) {
+      selectedId = null;
+      selectedKind = null;
+      memoryField.setFocusSelection(null);
+      memoryField.setFocused(null);
+      return;
+    }
+    selectedId = String(id);
+    selectedKind = kind;
+    const pos = position && Number.isFinite(position.x)
+      ? new THREE.Vector3(position.x, position.y, position.z)
+      : null;
+    memoryField.setFocusSelection({
+      id: selectedId,
+      kind,
+      clusterId: kind === 'cluster' ? selectedId : null,
+      position: pos
+    });
+    if (kind === 'session' && memoryField.getNodeTarget(selectedId)) {
+      memoryField.setFocused(selectedId);
+    } else {
+      memoryField.setFocused(null);
+    }
+  }
+
   function showClusterInfo(d) {
+    selectedClusterKey = resolveClusterLabelKey(d.cluster.id);
+    const target = d.target || (lookupClusterTarget(d.cluster.id) || {}).target || null;
+    applyFocusSelection('cluster', d.cluster.id, target);
+    updateClusterLabels();
     if (onSelect) {
       onSelect({
         kind: 'cluster',
@@ -593,6 +1216,12 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   }
 
   function showSessionInfo(n) {
+    selectedClusterKey = n && n.cluster_id !== undefined && n.cluster_id !== null
+      ? resolveClusterLabelKey(n.cluster_id)
+      : null;
+    const target = resolveSessionTarget(n.id);
+    applyFocusSelection('session', n.id, target ? target.position : null);
+    updateClusterLabels();
     if (onSelect) {
       onSelect({
         kind: 'session',
@@ -603,11 +1232,14 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   }
 
   function flyCameraTo(target, distance = 10) {
-    const dir = new THREE.Vector3().subVectors(camera.position, target);
+    const aim = target.clone();
+    aim.y = Math.max(aim.y, FLOOR_CLEARANCE);
+    const dir = new THREE.Vector3().subVectors(camera.position, aim);
     if (dir.lengthSq() < 0.0001) dir.set(1, 0.45, 1);
     dir.normalize();
-    const dest = target.clone().addScaledVector(dir, distance);
-    controls.setLookAt(dest.x, dest.y, dest.z, target.x, target.y, target.z, !staticMode);
+    const dest = aim.clone().addScaledVector(dir, distance);
+    dest.y = Math.max(dest.y, FLOOR_CLEARANCE);
+    controls.setLookAt(dest.x, dest.y, dest.z, aim.x, aim.y, aim.z, !staticMode);
     if (staticMode && engineActive) drawOnce();
   }
 
@@ -668,7 +1300,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       const group = new THREE.Group();
       group.position.set(x, baseY, z);
 
-      const coreColor = new THREE.Color(hex).lerp(new THREE.Color('#ffe7a8'), 0.28).multiplyScalar(1.45);
+      const coreColor = new THREE.Color(hex).lerp(new THREE.Color('#ffe7a8'), 0.28).multiplyScalar(1.0);
       const core = new THREE.Mesh(
         liveOrbGeo,
         new THREE.MeshBasicMaterial({ color: coreColor, toneMapped: false })
@@ -680,9 +1312,9 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
         new THREE.MeshStandardMaterial({
           color: hex,
           emissive: hex,
-          emissiveIntensity: isLive ? 1.1 : 0.75,
+          emissiveIntensity: isLive ? 0.65 : 0.45,
           transparent: true,
-          opacity: 0.42,
+          opacity: 0.34,
           roughness: 0.14,
           metalness: 0.1
         })
@@ -690,13 +1322,13 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       shell.scale.setScalar(orbSize);
       shell.userData = { session: raw };
 
-      const haloColor = new THREE.Color(isLive ? '#6df0b0' : hex).multiplyScalar(1.3);
+      const haloColor = new THREE.Color(isLive ? '#6df0b0' : hex).multiplyScalar(0.85);
       const halo = new THREE.Mesh(
         liveHaloGeo,
         new THREE.MeshBasicMaterial({
           color: haloColor,
           transparent: true,
-          opacity: isLive ? 0.85 : 0.52,
+          opacity: isLive ? 0.55 : 0.35,
           toneMapped: false
         })
       );
@@ -753,7 +1385,62 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     ) || null;
   }
   let down = null;
+  let lastHoverPickTime = 0;
+  let lastHoverPickX = -1e9;
+  let lastHoverPickY = -1e9;
   renderer.domElement.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; });
+  renderer.domElement.addEventListener('pointermove', (e) => {
+    // Hover picking is presentation-only; cap it near 30 Hz and ignore sub-2px
+    // jitter so mouse movement cannot stall the render frame on the iGPU.
+    const nowMs = performance.now();
+    const movedPx = Math.hypot(e.clientX - lastHoverPickX, e.clientY - lastHoverPickY);
+    if (nowMs - lastHoverPickTime < 28 || movedPx < 2) return;
+    lastHoverPickTime = nowMs;
+    lastHoverPickX = e.clientX;
+    lastHoverPickY = e.clientY;
+    ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+    ray.setFromCamera(ptr, camera);
+    const lHit = firstEnabledLiveHit();
+    const sHit = ray.intersectObjects(spireMeshes, false)[0];
+    const eHit = firstEnabledOrbHit();
+    const candidates = [];
+    if (lHit) candidates.push({ kind: 'live', hit: lHit });
+    if (sHit) candidates.push({ kind: 'spire', hit: sHit });
+    if (eHit) candidates.push({ kind: 'ember', hit: eHit });
+    candidates.sort((a, b) => a.hit.distance - b.hit.distance);
+    const best = candidates[0] || null;
+    const key = best && best.kind === 'spire' && best.hit.object.userData && best.hit.object.userData.cluster
+      ? String(best.hit.object.userData.cluster.id)
+      : null;
+    let pickKey = null;
+    if (best) {
+      if (best.kind === 'spire') pickKey = `spire:${String(best.hit.object.userData.cluster.id)}`;
+      else if (best.kind === 'live') pickKey = `live:${String(best.hit.object.userData.session.id)}`;
+      else pickKey = `ember:${String(best.hit.nodeId)}`;
+    }
+    const pickChanged = pickKey !== hoveredObjectKey;
+    hoveredObjectKey = pickKey;
+    if (best) {
+      hoverFloorPos.copy(best.hit.point);
+      hoverFloorTarget = 1;
+    } else {
+      hoverFloorTarget = 0;
+    }
+    memoryField.setHovered(best && best.kind === 'ember' ? best.hit.nodeId : null);
+    if (key !== hoveredClusterKey) {
+      hoveredClusterKey = key;
+      updateClusterLabels();
+    }
+    if (staticMode && engineActive && pickChanged) drawOnce();
+  });
+  renderer.domElement.addEventListener('pointerleave', () => {
+    hoveredClusterKey = null;
+    hoveredObjectKey = null;
+    hoverFloorTarget = 0;
+    memoryField.setHovered(null);
+    updateClusterLabels();
+    if (staticMode && engineActive) drawOnce();
+  });
   renderer.domElement.addEventListener('pointerup', (e) => {
     if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
     down = null;
@@ -789,8 +1476,10 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     const target = candidates[0] ? candidates[0].point.clone() : null;
     if (target) {
       // pull camera to ~10 units from the target along current view direction
+      target.y = Math.max(target.y, FLOOR_CLEARANCE);
       const dir = new THREE.Vector3().subVectors(camera.position, target).normalize();
       const dest = target.clone().addScaledVector(dir, 10);
+      dest.y = Math.max(dest.y, FLOOR_CLEARANCE);
       controls.setLookAt(dest.x, dest.y, dest.z, target.x, target.y, target.z, !staticMode);
       if (staticMode && engineActive) drawOnce();
     }
@@ -801,6 +1490,10 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     camera.updateProjectionMatrix();
     renderer.setSize(innerWidth, innerHeight);
     composer.setSize(innerWidth, innerHeight);
+    reflector.getRenderTarget().setSize(
+      Math.max(1, Math.floor(innerWidth * 0.25)),
+      Math.max(1, Math.floor(innerHeight * 0.25))
+    );
   };
   addEventListener('resize', handleResize);
 
@@ -810,6 +1503,11 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   window.__strataLook = (px, py, pz, tx, ty, tz) => {
     controls.setLookAt(px, py, pz, tx, ty, tz, false);
     controls.update(0.5);
+    enforceFloorClearance();
+    shaderTime.value = 3.0;
+    memoryField.update(3.0, 0.5, camera);
+    updateHoverFloor(0.5);
+    updateClusterLabels();
     composer.render();
     return true;
   };
@@ -847,20 +1545,28 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     if (!engineActive) return;
     const dt = Math.min(0.05, clock.getDelta());
     const t = clock.getElapsedTime();
-    memoryField.update(t);
+    shaderTime.value = t;
+    memoryField.update(t, dt, camera);
+    updateHoverFloor(dt);
     updateSparks(t);
     animateLiveOrbs(t);
-    river.material.color.setRGB(0.79 + Math.sin(t * 1.4) * 0.04, 0.40 + Math.sin(t * 1.4) * 0.03, 0.09);
+    river.material.color.setRGB(0.18 + Math.sin(t * 1.4) * 0.015, 0.09 + Math.sin(t * 1.4) * 0.01, 0.02);
     dustPts.rotation.y = t * 0.01;
+    updateClusterLabels();
     updateDepthReadout();
     rafId = requestAnimationFrame(frame);
     controls.update(dt);   // camera-controls needs delta for inertia/transitions
+    enforceFloorClearance();
     composer.render();
   }
   // One deterministic pose + immediate redraws for static captures.
   function drawOnce() {
-    memoryField.update(3.0); // fixed swirl phase for deterministic capture
+    shaderTime.value = 3.0; // fixed shader phase for deterministic capture
+    memoryField.update(3.0, 0.5, camera); // settle swirl/hover/focus for capture
+    updateHoverFloor(0.5);
     controls.update(0.05);
+    enforceFloorClearance();
+    updateClusterLabels();
     updateDepthReadout();
     composer.render();
   }
@@ -893,19 +1599,32 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       if (!selection) return;
       if (selection.kind === 'session') {
         const hit = resolveSessionTarget(selection.id);
+        applyFocusSelection('session', selection.id, hit ? hit.position : null);
         if (hit) flyCameraTo(hit.position, 10);
         return;
       }
+      selectedClusterKey = resolveClusterLabelKey(selection.id);
+      updateClusterLabels();
       const hit = lookupClusterTarget(selection.id);
+      applyFocusSelection('cluster', selection.id, hit ? hit.target : null);
       if (hit) flyCameraTo(hit.target, Math.min(30, Math.max(12, hit.height * 0.35 + 7)));
     }
 
     reset() {
+      selectedClusterKey = null;
+      hoveredClusterKey = null;
+      hoveredObjectKey = null;
+      hoverFloorTarget = 0;
+      hoverFloorActive = 0;
+      floor.material.uniforms.uHoverActive.value = 0;
+      memoryField.setHovered(null);
+      applyFocusSelection(null);
       controls.setLookAt(
         Math.sin(CAM_THETA) * 92, 62, Math.cos(CAM_THETA) * 92,
         0, 18, 0,
         !staticMode
       );
+      updateClusterLabels();
       if (staticMode && engineActive) drawOnce();
     }
 
@@ -973,6 +1692,9 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       memoryField.dispose();
       liveOrbGeo.dispose();
       liveHaloGeo.dispose();
+      reflector.dispose();
+      reflector.geometry.dispose();
+      environmentRT.dispose();
       controls.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode) {
