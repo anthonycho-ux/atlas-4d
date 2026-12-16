@@ -8,6 +8,7 @@ import { fetchJson, renderMarkdown, WisdomDrawer } from './wisdom-ui.js';
 import { bootStrata } from './strata.js';
 import { bootGps } from './app.js';
 import { LiveFeedController } from './live-feed.js';
+import { SessionRefresherPanel } from './refresher-ui.js';
 
 const AGENT_HEX = { hermes: '#39d98a', devin: '#67a8ff', claude: '#c783ff', aside: '#ff9e5e' };
 const ALL_AGENTS = ['hermes', 'devin', 'claude', 'aside'];
@@ -286,6 +287,7 @@ class StudioShell {
       onFlyTo: (id) => this.flyToSession(id)
     });
     this.wisdom.setSelection(null); // show instructions before any selection
+    this.refresher = new SessionRefresherPanel({ fetchJson, copyText });
 
     this.bindChrome();
     this.start();
@@ -730,6 +732,7 @@ class StudioShell {
     const rootEl = this.detailsEl;
     rootEl.replaceChildren();
     if (!sel) {
+      this.refresher.clear();
       rootEl.appendChild(el('div', 'search-empty', 'Select a session orb or idea spire to inspect it.'));
       return;
     }
@@ -740,12 +743,16 @@ class StudioShell {
     if (sel.kind === 'session') {
       const node = this.nodesById.get(sel.id);
       if (!node) {
+        this.refresher.clear();
         rootEl.append(el('div', 'sd-title', sel.label), el('div', 'search-empty', 'session not found in graph'));
         return;
       }
       if (node.live) badges.appendChild(el('span', 'sd-badge live', '● live'));
       rootEl.appendChild(badges);
       rootEl.appendChild(el('h2', 'sd-title', node.title || sel.label));
+      const refresherSlot = el('div', 'sd-refresher-slot');
+      rootEl.appendChild(refresherSlot);
+      this.refresher.mount(refresherSlot, node);
       if (node.summary && node.summary !== node.title) {
         rootEl.appendChild(el('p', 'sd-summary', node.summary));
       }
@@ -797,6 +804,7 @@ class StudioShell {
       return;
     }
 
+    this.refresher.clear();
     const cluster = this.lookupCluster(sel.id);
     if (!cluster) {
       rootEl.append(el('div', 'sd-title', sel.label), el('div', 'search-empty', 'cluster not found in graph'));

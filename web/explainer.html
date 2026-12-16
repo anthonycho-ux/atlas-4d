@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="color-scheme" content="dark">
+  <title>Atlas 4D — How the Mindmap Works</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%23ffd27a'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #050711;
+      color: #ecf4ff;
+    }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #050711;
+    }
+    [hidden] { display: none !important; }
+    #scene {
+      position: fixed;
+      inset: 0;
+      touch-action: none;
+    }
+    canvas { display: block; }
+    .xp-glass {
+      background: linear-gradient(135deg, rgba(8, 15, 34, 0.88), rgba(9, 18, 42, 0.66));
+      border: 1px solid rgba(126, 208, 255, 0.24);
+      border-radius: 16px;
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+      backdrop-filter: blur(8px);
+      box-sizing: border-box;
+    }
+    #xp-brand {
+      position: fixed;
+      top: max(10px, env(safe-area-inset-top));
+      left: max(12px, env(safe-area-inset-left));
+      z-index: 5;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 14px;
+    }
+    #xp-brand .brand-name {
+      font-size: 15px;
+      font-weight: 760;
+      letter-spacing: 0.05em;
+    }
+    #xp-brand .brand-sub {
+      font-size: 11px;
+      color: #9fc3e8;
+      letter-spacing: 0.04em;
+    }
+    #xp-brand a.back-link {
+      font-size: 11px;
+      font-weight: 650;
+      color: #ffd27a;
+      text-decoration: none;
+      padding: 3px 9px;
+      border: 1px solid rgba(255, 210, 122, 0.35);
+      border-radius: 999px;
+      transition: background 0.15s ease;
+    }
+    #xp-brand a.back-link:hover { background: rgba(255, 210, 122, 0.14); }
+    #xp-caption {
+      position: fixed;
+      left: 50%;
+      bottom: 108px;
+      transform: translateX(-50%);
+      z-index: 4;
+      width: min(620px, calc(100vw - 32px));
+      padding: 14px 18px;
+      text-align: center;
+      transition: opacity 0.45s ease;
+    }
+    #xp-caption h2 {
+      margin: 0 0 6px;
+      font-size: 17px;
+      font-weight: 740;
+      letter-spacing: 0.03em;
+      color: #ffe6b0;
+    }
+    #xp-caption p {
+      margin: 0;
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: #c9ddf5;
+    }
+    #xp-readout {
+      margin-top: 8px;
+      font-size: 11px;
+      letter-spacing: 0.05em;
+      color: #8fd8ff;
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    #xp-controls {
+      position: fixed;
+      left: 50%;
+      bottom: max(18px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      z-index: 5;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 9px;
+      padding: 11px 16px;
+      width: min(680px, calc(100vw - 32px));
+    }
+    .xp-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; }
+    .xp-btn {
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 680;
+      color: #ecf4ff;
+      background: rgba(126, 208, 255, 0.10);
+      border: 1px solid rgba(126, 208, 255, 0.34);
+      border-radius: 999px;
+      padding: 5px 14px;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+    .xp-btn:hover { background: rgba(126, 208, 255, 0.22); }
+    .xp-btn:active { transform: scale(0.96); }
+    .xp-btn.primary {
+      background: rgba(255, 210, 122, 0.16);
+      border-color: rgba(255, 210, 122, 0.5);
+      color: #ffd27a;
+      min-width: 86px;
+    }
+    .xp-btn.primary:hover { background: rgba(255, 210, 122, 0.28); }
+    .xp-pill {
+      font: inherit;
+      font-size: 11px;
+      font-weight: 640;
+      letter-spacing: 0.02em;
+      color: #a8c4e4;
+      background: transparent;
+      border: 1px solid rgba(140, 170, 220, 0.28);
+      border-radius: 999px;
+      padding: 4px 11px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .xp-pill:hover { color: #ecf4ff; border-color: rgba(140, 170, 220, 0.6); }
+    .xp-pill.active {
+      color: #ffe6b0;
+      border-color: rgba(255, 210, 122, 0.72);
+      background: rgba(255, 210, 122, 0.14);
+      box-shadow: 0 0 12px rgba(255, 190, 90, 0.22);
+    }
+    #xp-progress {
+      width: 100%;
+      height: 3px;
+      border-radius: 2px;
+      background: rgba(140, 170, 220, 0.18);
+      overflow: hidden;
+    }
+    #xp-progress > div {
+      height: 100%;
+      width: 0%;
+      border-radius: 2px;
+      background: linear-gradient(90deg, #ffd27a, #ff9e5e);
+      transition: width 0.25s linear;
+    }
+    #xp-loading {
+      position: fixed;
+      inset: 0;
+      z-index: 9;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #050711;
+      color: #9fc3e8;
+      font-size: 14px;
+      letter-spacing: 0.06em;
+    }
+    #xp-hint {
+      position: fixed;
+      right: max(12px, env(safe-area-inset-right));
+      bottom: max(18px, env(safe-area-inset-bottom));
+      z-index: 4;
+      padding: 7px 11px;
+      font-size: 10.5px;
+      color: #7fa0c8;
+      letter-spacing: 0.04em;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.js",
+        "three/addons/": "./vendor/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="scene" aria-label="Atlas 4D explainer scene"></div>
+  <div id="xp-loading">loading the explainer…</div>
+  <script type="module" src="./explainer.js"></script>
+</body>
+</html>

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Iterable
 
 from live_delta import GraphRefresher, LiveDeltaCollector
+from memory_refresher import SessionMemoryRefresher
 from wisdom_library import (
     DEFAULT_GRAPH_PATH,
     DEFAULT_SHELF_ROOT,
@@ -247,6 +248,7 @@ class WisdomService:
         lens: LensRotator | None = None,
         delta_collector: LiveDeltaCollector | None = None,
         graph_refresher: GraphRefresher | None = None,
+        refresher: SessionMemoryRefresher | None = None,
         stream_interval: float = 10.0,
     ):
         self.graph = graph or LocalGraphIndex()
@@ -258,6 +260,12 @@ class WisdomService:
         self.graph_refresher = graph_refresher or GraphRefresher(
             graph_path=self.graph.path,
             on_complete=self.reload_graph,
+        )
+        self.refresher = refresher or SessionMemoryRefresher(
+            reader=self.reader,
+            graph_path=self.graph.path,
+            delta_collector=self.delta_collector,
+            lens_provider=self.lens,
         )
         self.stream_interval = max(0.05, float(stream_interval))
 
@@ -343,6 +351,22 @@ class WisdomService:
 
     def refresh_status(self) -> dict[str, object]:
         return self.graph_refresher.status()
+
+    def refresh_session(self, payload: dict[str, object]) -> dict[str, object]:
+        raw_id = payload.get("session_id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ValueError("session_id must be a non-empty string")
+        session_id = raw_id.strip()
+        mode = payload.get("mode", "deep")
+        if not isinstance(mode, str) or mode not in ("fast", "deep"):
+            raise ValueError("mode must be 'fast' or 'deep'")
+        known = session_id in self.graph.nodes
+        if not known:
+            live_sessions = self.live_delta(since=0.0).get("sessions") or []
+            known = any(isinstance(item, dict) and item.get("id") == session_id for item in live_sessions)
+        if not known:
+            raise ValueError(f"unknown session_id: {session_id}")
+        return self.refresher.refresh(session_id, mode=mode)
 
 
 class WisdomRequestHandler(SimpleHTTPRequestHandler):
@@ -549,6 +573,8 @@ class WisdomRequestHandler(SimpleHTTPRequestHandler):
                 self._json(200, self.service.save(payload))
             elif parsed.path == "/api/refresh-graph":
                 self._json(200, self.service.refresh_graph())
+            elif parsed.path == "/api/refresh-session":
+                self._json(200, self.service.refresh_session(payload))
             else:
                 self._error(404, "unknown API endpoint")
         except LensError as exc:
