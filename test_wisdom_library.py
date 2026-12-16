@@ -153,6 +153,16 @@ class PersonaPoolTestCase(unittest.TestCase):
         with self.assertRaises(KeyError):
             pool.get_persona("atlas-test-persona-that-does-not-exist")
 
+    def test_real_persona_pool_includes_ben_hunt(self) -> None:
+        pool = PersonaPool()
+        if not any(root.is_dir() for root in pool._roots):  # local fixture absence only
+            self.skipTest("local persona roots are not present on this host")
+
+        slugs = {str(item["slug"]) for item in pool.list_personas()}
+        self.assertIn("ben-hunt", slugs)
+        detail = pool.get_persona("ben-hunt")
+        self.assertTrue(str(detail.get("body") or "").strip())
+
     def test_match_contrasting_has_two_domain_lenses_and_orthogonal_outsider(self) -> None:
         pool = PersonaPool()
         if not pool.list_personas():
@@ -566,6 +576,14 @@ def deterministic_completion(prompt: str, max_tokens: int, temperature: float) -
             width = min(60, len(quote))
             fragment = quote[:width] if width >= 24 else quote
             citations.append(f'[cite: {block["source_session_id"]} :: "{fragment}"]')
+        if "TASK MODE: CRITIQUE" in prompt:
+            return (
+                "Implicit narrative: the blocks assume tighter control alone creates insight. "
+                f"Contradicting or missing evidence: {citations[0]} shows a privacy boundary, while "
+                f"{citations[1]} focuses on delegation without measuring whether users act on the output. "
+                "Forcing question: Why am I focusing on this now? Because unverified narrative comfort "
+                "feels safer than testing whether the mechanism actually changes decisions."
+            )
         return (
             "The hidden bottleneck is not memory volume but trusted activation. "
             "A privacy preserving memory graph becomes useful only when retrieval, citation, and human review stay coupled. "
@@ -819,7 +837,7 @@ class WisdomServerApiTestCase(unittest.TestCase):
                 }
             )
 
-        for mode in ("breakthrough", "story"):
+        for mode in ("breakthrough", "story", "critique"):
             with self.subTest(mode=mode):
                 status, payload = self._request_json(
                     "POST",
@@ -837,6 +855,53 @@ class WisdomServerApiTestCase(unittest.TestCase):
                 self.assertIn(fragment, output)
                 self.assertEqual(payload["lane"]["kind"], "injected")
                 self.assertEqual(payload["persona"]["slug"], "alpha-memory")
+                if mode == "critique":
+                    self.assertIn("Why am I focusing on this now?", output)
+
+    def test_critique_mode_prompt_and_citation_validation(self) -> None:
+        blocks = [
+            {
+                "title": f"Fixture block {index}",
+                "thought": "A source-grounded fixture thought.",
+                "feeling": "Careful and focused.",
+                "source_session_id": excerpt["source_session_id"],
+                "source_title": excerpt["source_title"],
+                "quote": excerpt["text"][:80],
+            }
+            for index, excerpt in enumerate(FIXTURE_EXCERPTS[:2], start=1)
+        ]
+        persona = {
+            "slug": "ben-hunt",
+            "name": "Ben Hunt",
+            "description": "Critical Distance and narrative structure",
+            "domain": "narrative, markets, epistemology",
+            "tags": ["narrative", "critical-distance"],
+            "body": "Ask what story is being told and why now.",
+        }
+        seen_prompts: list[str] = []
+
+        def capture_complete(prompt: str, max_tokens: int, temperature: float) -> str:
+            seen_prompts.append(prompt)
+            return deterministic_completion(prompt, max_tokens, temperature)
+
+        rotator = LensRotator(complete_fn=capture_complete)
+        output = rotator.rotate_lens(blocks, persona, "critique")
+        self.assertIn("Why am I focusing on this now?", output)
+        self.assertTrue(seen_prompts)
+        self.assertIn("TASK MODE: CRITIQUE", seen_prompts[0])
+        self.assertIn("implicit narrative", seen_prompts[0].lower())
+        self.assertIn("contradicting or missing evidence", seen_prompts[0].lower())
+        self.assertIn("Why am I focusing on this now?", seen_prompts[0])
+
+        bad_rotator = LensRotator(
+            complete_fn=lambda _p, _m, _t: "This critique has no citations at all, even though it is long enough to pass the minimum character length check for lens rotation output."
+            * 2
+        )
+        with self.assertRaises(wisdom_library.LensError):
+            bad_rotator.rotate_lens(blocks, persona, "critique")
+
+        with self.assertRaises(ValueError):
+            rotator.rotate_lens(blocks, persona, "invalid-mode")
 
     def test_api_save_and_shelves_roundtrip(self) -> None:
         content = (

@@ -641,9 +641,20 @@ class LocalGatewayLane:
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+            with opener.open(req, timeout=self.timeout) as response:
                 data = json.load(response)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace").strip()[:240]
+            except Exception:
+                detail = ""
+            msg = f"local gateway lane {self.info.model} failed: HTTP {exc.code}"
+            if detail:
+                msg = f"{msg} ({detail})"
+            raise LensError(msg) from exc
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise LensError(f"local gateway lane {self.info.model} failed: {exc}") from exc
         choice = (data.get("choices") or [{}])[0]
@@ -876,18 +887,29 @@ EXCERPTS JSON:
         return len(citations), valid
 
     def rotate_lens(self, blocks: list[dict[str, object]], persona: dict[str, object], mode: str) -> str:
-        if mode not in ("breakthrough", "story"):
-            raise ValueError("mode must be 'breakthrough' or 'story'")
+        mode_prompts = {
+            "breakthrough": (
+                "Write a breakthrough reframe: a non-obvious solution synthesis. Attack the frame itself, "
+                "identify the hidden bottleneck, propose a concrete experiment or mechanism, and name what "
+                "the obvious answer misses. Use sharp operational language."
+            ),
+            "story": (
+                "Write a compelling short story or essay draft grounded in the lived record. Make it narrative, "
+                "specific, and emotionally honest, but do not invent events or facts beyond the cited excerpts."
+            ),
+            "critique": (
+                "Apply Critical Distance to challenge the user's framing across these curated blocks:\n"
+                "1. Surface the implicit narrative the user is telling themselves across the blocks.\n"
+                "2. Name contradicting or missing evidence directly from the cited transcripts (cite at least "
+                "two exact [cite: source_session_id :: \"quote fragment\"] spans).\n"
+                "3. Pose one Ben Hunt-style forcing question: \"Why am I focusing on this now?\""
+            ),
+        }
+        if mode not in mode_prompts:
+            raise ValueError("mode must be 'breakthrough', 'story', or 'critique'")
         self._validate_input_blocks(blocks)
         name = str(persona.get("name") or persona.get("slug") or "persona")
-        mode_instructions = (
-            "Write a breakthrough reframe: a non-obvious solution synthesis. Attack the frame itself, "
-            "identify the hidden bottleneck, propose a concrete experiment or mechanism, and name what "
-            "the obvious answer misses. Use sharp operational language."
-            if mode == "breakthrough"
-            else "Write a compelling short story or essay draft grounded in the lived record. Make it narrative, "
-            "specific, and emotionally honest, but do not invent events or facts beyond the cited excerpts."
-        )
+        mode_instructions = mode_prompts[mode]
         persona_body = _clean_text(persona.get("body") or "", 3600)
         blocks_json = json.dumps(blocks, ensure_ascii=False, indent=2)
         base_prompt = f"""You are rotating the expert lens of {name} over source-grounded memory blocks.

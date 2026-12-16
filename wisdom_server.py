@@ -319,8 +319,8 @@ class WisdomService:
             raise ValueError("blocks must be a list")
         slug = str(payload.get("persona_slug") or "")
         mode = str(payload.get("mode") or "breakthrough")
-        if mode not in ("breakthrough", "story"):
-            raise ValueError("mode must be breakthrough or story")
+        if mode not in ("breakthrough", "story", "critique"):
+            raise ValueError("mode must be breakthrough, story, or critique")
         persona = self.personas.get_persona(slug)
         output = self.lens().rotate_lens(blocks, persona, mode)
         return {mode: output, "mode": mode, "persona": self.personas.get_persona(slug) | {"body": ""}, "lane": self.lens().lane_info}
@@ -549,6 +549,50 @@ class WisdomRequestHandler(SimpleHTTPRequestHandler):
                 self._error(404, "shelf not found")
                 return
             self._json(200, {"filename": filename, "content": content})
+            return
+        if parsed.path == "/api/session-media":
+            if not self._browser_boundary_ok():
+                self._error(403, "forbidden host or origin")
+                return
+            params = urllib.parse.parse_qs(parsed.query)
+            session_id = (params.get("session_id") or [""])[0].strip()
+            raw_idx = (params.get("idx") or ["0"])[0].strip()
+            if not session_id:
+                self._error(400, "session_id must be a non-empty string")
+                return
+            try:
+                idx = int(raw_idx)
+            except ValueError:
+                self._error(400, "idx must be a non-negative integer")
+                return
+            if idx < 0:
+                self._error(400, "idx must be a non-negative integer")
+                return
+            try:
+                media_path = self.service.refresher.resolve_media_file(session_id, idx)
+                data = media_path.read_bytes()
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            except FileNotFoundError:
+                self._error(404, "session media not found")
+                return
+            content_type = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+            }.get(media_path.suffix.lower())
+            if not content_type:
+                self._error(404, "unsupported media type")
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
             return
         if parsed.path.startswith("/api/"):
             self._error(404, "unknown API endpoint")

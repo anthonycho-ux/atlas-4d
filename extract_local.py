@@ -9,11 +9,16 @@ and emergent topic clusters across Hermes, Devin, Claude Code, and Mac Aside.
 All SQLite stores are opened strictly read-only (?mode=ro).
 """
 
+import argparse
+import hashlib
 import json
 import math
 import os
 import re
+import socket
 import time
+import urllib.error
+import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +26,11 @@ from pathlib import Path
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import svds
+
+try:
+    from wisdom_library import LocalGatewayLane
+except Exception:
+    LocalGatewayLane = None
 
 from extract import (
     CLAUDE_ROOT,
@@ -36,6 +46,9 @@ from extract import (
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "web" / "local-graph.json"
+CLUSTER_NAME_CACHE = ROOT / "out" / "syntheses" / "cluster-name-cache.json"
+GATEWAY_HOST = "127.0.0.1"
+GATEWAY_PORT = 3425
 ASIDE_EXTRACTED_DIR = Path.home() / "Projects" / "agent-mindmap" / "extract" / "out" / "aside"
 
 TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,30}")
@@ -82,6 +95,9 @@ STOPWORDS = frozenset({
     "dev", "prod", "main", "master", "branch", "commit", "repo",
     "on", "to", "in", "of", "is", "at", "by", "or", "an", "as", "no", "it",
     "my", "we", "up", "do", "be", "so", "if", "via", "per",
+    # Formatting / generic clutter tokens
+    "indented", "below", "above", "merged", "scheduled", "results",
+    "factor", "tagging", "verify", "model", "desk",
 })
 
 
@@ -458,183 +474,218 @@ def format_term_title(term):
     return " ".join(formatted)
 
 
-def compute_semantic_layout(nodes, max_vocab=6000, svd_dims=24):
-    """Compute TF-IDF + SVD embeddings, constellation island 3D coords, pod edges, and clusters."""
-    n = len(nodes)
-    if n == 0:
-        return [], []
+class RoutineQuarantine:
+    """Identifies automated routine, cron, and watchdog sessions for quarantine."""
 
-    docs = []
-    df = Counter()
-    for node in nodes:
-        text = " ".join([
-            node["title"],
-            node["title"],  # up-weight title
-            node["project"],
-            " ".join(node.get("tags") or []),
-            node["summary"],
-        ])
-        toks = tokenize(text)
-        docs.append(toks)
-        for tok in set(toks):
-            df[tok] += 1
+    KEYWORDS = (
+        "routine ledger",
+        "fleet health",
+        "watchdog",
+        "daily pulse",
+        "daily tidy",
+        "self-review",
+        "crumpet-unlock-watch",
+        "marketplace deal scan",
+        "fleet-consolidation-scout",
+        "dispatcher",
+        "market desk",
+    )
 
-    # Keep terms appearing in >= 2 docs and < 45% of corpus
-    max_df = max(2, int(n * 0.45))
-    vocab_items = [(tok, cnt) for tok, cnt in df.items() if 2 <= cnt <= max_df]
-    vocab_items.sort(key=lambda x: x[1], reverse=True)
-    vocab = {tok: idx for idx, (tok, _) in enumerate(vocab_items[:max_vocab])}
-    v_size = len(vocab)
+    def is_routine(self, node):
+        if str(node.get("source") or "").strip().lower() == "cron":
+            return True
+        haystack = " ".join([
+            str(node.get("title") or ""),
+            str(node.get("project") or ""),
+        ]).lower()
+        return any(kw in haystack for kw in self.KEYWORDS)
 
-    if v_size < 4:
-        for idx, node in enumerate(nodes):
-            angle = (idx / max(1, n)) * math.pi * 2
-            node["sx"] = round(math.cos(angle) * 28.0, 3)
-            node["sy"] = round(math.log1p(max(0, node["size"])) * 3.0, 3)
-            node["sz"] = round(math.sin(angle) * 28.0, 3)
-            node["cluster_id"] = 0
-        return [], []
+    def partition(self, nodes):
+        non_routine, routine = [], []
+        for node in nodes:
+            if self.is_routine(node):
+                routine.append(node)
+            else:
+                non_routine.append(node)
+        return non_routine, routine
 
-    rows, cols, vals = [], [], []
-    for i, toks in enumerate(docs):
-        tf = Counter(t for t in toks if t in vocab)
-        if not tf:
-            continue
-        for tok, cnt in tf.items():
-            j = vocab[tok]
-            idf = math.log((1.0 + n) / (1.0 + df[tok])) + 1.0
-            rows.append(i)
-            cols.append(j)
-            vals.append((1.0 + math.log(cnt)) * idf)
 
-    mat = sparse.csr_matrix((vals, (rows, cols)), shape=(n, v_size), dtype=np.float32)
-    k = min(svd_dims, min(mat.shape) - 1)
-    u, s, _vt = svds(mat, k=k)
-    order = np.argsort(s)[::-1]
-    u = u[:, order]
-    s = s[order]
-    emb = u * s
-    norms = np.linalg.norm(emb, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    emb = emb / norms
+class ClusterRoleClassifier:
+    """Deterministically classifies each cluster into a cognitive role."""
 
-    # Lightweight spherical k-means into 12-20 distinct Topic Islands
-    num_clusters = min(20, max(12, n // 280))
-    rng = np.random.default_rng(42)
-    centroids = emb[rng.choice(n, size=min(num_clusters, n), replace=False)].copy()
-    assign = np.zeros(n, dtype=np.int32)
-    for _ in range(10):
-        assign = np.argmax(emb @ centroids.T, axis=1)
-        for c in range(len(centroids)):
-            mask = assign == c
-            if np.any(mask):
-                mean_vec = emb[mask].mean(axis=0)
-                norm = np.linalg.norm(mean_vec)
-                centroids[c] = mean_vec / (norm if norm > 0 else 1.0)
+    KNOT_SIGNALS = frozenset({
+        "lockout", "locked", "mfa", "2fa", "otp", "error", "errors", "alert",
+        "alerts", "timeout", "timeouts", "fail", "failed", "failure", "broken",
+        "crash", "crashed", "blocked", "bug", "debug", "issue", "retry",
+        "incident", "troubleshoot", "diagnose", "auth",
+    })
+    BUILD_SIGNALS = frozenset({
+        "build", "fix", "implement", "implementation", "spec", "test", "tests",
+        "testing", "ui", "ux", "repo", "feature", "refactor", "deploy",
+        "migration", "patch", "pr", "commit", "cli", "api", "css", "html",
+        "js", "ts", "python", "component", "endpoint", "schema", "pipeline",
+        "plugin", "skill", "server", "dashboard", "app", "web",
+    })
+    THESIS_SIGNALS = frozenset({
+        "research", "philosophy", "wisdom", "notebook", "strategy", "strategic",
+        "thesis", "theory", "architecture", "essay", "writing", "knowledge",
+        "memory", "curate", "curation", "persona", "lenses", "analysis",
+        "study", "synthesis", "north", "star", "roadmap", "vision", "concept",
+        "market", "macro", "options", "trading", "portfolio", "quant",
+    })
 
-    # Collect valid clusters (>= 3 sessions) and per-cluster token frequencies for c-TF-IDF
-    valid_c_ids = []
-    cluster_idxs = {}
-    cf = {}
-    cluster_df = Counter()
-    for c in range(len(centroids)):
-        idxs = np.where(assign == c)[0]
-        if len(idxs) < 3:
-            continue
-        valid_c_ids.append(c)
-        cluster_idxs[c] = idxs
-        c_freq = Counter()
-        for idx in idxs:
-            node = nodes[int(idx)]
-            uni = set(tokenize(
-                " ".join([node["title"], node["title"], node["project"], " ".join(node.get("tags") or [])]),
-                unigrams_only=True,
-            ))
-            for tok in uni:
-                c_freq[tok] += 1
-        cf[c] = c_freq
-        for tok in c_freq:
-            cluster_df[tok] += 1
+    def classify(self, member_nodes, start_ts, end_ts, label=""):
+        n = max(1, len(member_nodes))
+        knot_hits = 0.0
+        build_hits = 0.0
+        thesis_hits = 0.0
+        for node in member_nodes:
+            text = " ".join([
+                str(node.get("title") or ""),
+                str(node.get("project") or ""),
+                " ".join(node.get("tags") or []),
+            ]).lower()
+            toks = set(TOKEN_RE.findall(text))
+            if toks & self.KNOT_SIGNALS:
+                knot_hits += len(toks & self.KNOT_SIGNALS)
+            if toks & self.BUILD_SIGNALS:
+                build_hits += len(toks & self.BUILD_SIGNALS)
+            if toks & self.THESIS_SIGNALS:
+                thesis_hits += len(toks & self.THESIS_SIGNALS)
 
+        label_toks = set(TOKEN_RE.findall((label or "").lower()))
+        knot_score = (knot_hits / n) + 0.5 * len(label_toks & self.KNOT_SIGNALS)
+        build_score = (build_hits / n) + 0.5 * len(label_toks & self.BUILD_SIGNALS)
+        thesis_score = (thesis_hits / n) + 0.5 * len(label_toks & self.THESIS_SIGNALS)
+
+        span_days = max(0.0, float(end_ts - start_ts)) / 86400.0
+        if span_days >= 60.0:
+            thesis_score += 0.6
+
+        if knot_score > build_score and knot_score > thesis_score and knot_score > 0.0:
+            return "Unresolved Knot"
+        if thesis_score > build_score:
+            return "Core Thesis"
+        return "Active Build"
+
+
+class ClusterNamer:
+    """Optionally refines cluster labels via group/free-lane with local caching."""
+
+    def __init__(self, cache_path=CLUSTER_NAME_CACHE, enabled=True):
+        self.cache_path = Path(cache_path)
+        self.enabled = bool(enabled and LocalGatewayLane is not None)
+        self._cache = self._load_cache()
+        self._lane = None
+        self._probed = False
+        self._dirty = False
+
+    def _load_cache(self):
+        if not self.cache_path.is_file():
+            return {}
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def save_cache(self):
+        if not self._dirty:
+            return
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self.cache_path.write_text(
+            json.dumps(self._cache, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        self._dirty = False
+
+    def _ensure_lane(self):
+        if not self.enabled:
+            return None
+        if self._probed:
+            return self._lane
+        self._probed = True
+        try:
+            with socket.create_connection((GATEWAY_HOST, GATEWAY_PORT), timeout=1.5):
+                pass
+        except OSError:
+            self._lane = None
+            return None
+        self._lane = LocalGatewayLane("group/free-lane", timeout=20.0)
+        return self._lane
+
+    @staticmethod
+    def _top_titles(member_nodes, limit=10):
+        ranked = sorted(
+            member_nodes,
+            key=lambda n: (int(n.get("size") or 0), float(n.get("end") or 0.0)),
+            reverse=True,
+        )
+        titles = []
+        seen = set()
+        for node in ranked:
+            t = str(node.get("title") or "").strip()
+            if t and t not in seen:
+                seen.add(t)
+                titles.append(t)
+                if len(titles) >= limit:
+                    break
+        return titles
+
+    @staticmethod
+    def _signature(titles):
+        raw = "\n".join(titles).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+    @staticmethod
+    def _clean_name(raw, fallback):
+        if not raw:
+            return fallback
+        line = str(raw).strip().splitlines()[0].strip()
+        line = line.strip("\"'`*_#:- ")
+        line = WHITESPACE_RE.sub(" ", line).strip()
+        words = line.split()
+        if not (1 <= len(words) <= 7) or len(line) > 64:
+            return fallback
+        return line
+
+    def name_cluster(self, member_nodes, fallback_label):
+        titles = self._top_titles(member_nodes, limit=10)
+        if not titles:
+            return fallback_label
+        sig = self._signature(titles)
+        cached = self._cache.get(sig)
+        if isinstance(cached, str) and cached.strip():
+            return cached.strip()
+
+        lane = self._ensure_lane()
+        if lane is None:
+            return fallback_label
+
+        bullet_list = "\n".join(f"- {t}" for t in titles)
+        prompt = (
+            "Name this cluster of related software/research sessions in 3 to 5 crisp, "
+            "human-readable words (Title Case). Return ONLY the label, no quotes or punctuation.\n\n"
+            f"Top session titles:\n{bullet_list}\n\nFallback keywords: {fallback_label}"
+        )
+        try:
+            raw = lane.complete(prompt, max_tokens=48, temperature=0.2)
+            cleaned = self._clean_name(raw, fallback_label)
+            if cleaned != fallback_label:
+                self._cache[sig] = cleaned
+                self._dirty = True
+            return cleaned
+        except Exception:
+            return fallback_label
+
+
+def _compute_ctfidf_labels(valid_c_ids, cluster_idxs, cf, cluster_df):
     k_valid = len(valid_c_ids)
-    if k_valid == 0:
-        return [], []
-
-    # 1. Force-repelled 2D island centers from centered centroid SVD
-    C_mat = np.stack([centroids[c] for c in valid_c_ids], axis=0)
-    C_centered = C_mat - C_mat.mean(axis=0, keepdims=True)
-    if k_valid >= 3 and C_centered.shape[1] >= 2:
-        u_c, s_c, _ = np.linalg.svd(C_centered, full_matrices=False)
-        pos2d = (u_c[:, :2] * s_c[:2]).astype(np.float64)
-    else:
-        pos2d = np.array([
-            [math.cos(i * 2.0 * math.pi / k_valid), math.sin(i * 2.0 * math.pi / k_valid)]
-            for i in range(k_valid)
-        ], dtype=np.float64)
-
-    radii = np.linalg.norm(pos2d, axis=1)
-    r_scale = 34.0 / (float(np.percentile(radii, 95)) or 1.0)
-    pos2d *= r_scale
-
-    min_dist = 15.5
-    for _it in range(150):
-        for a in range(k_valid):
-            for b in range(a + 1, k_valid):
-                dx = pos2d[b, 0] - pos2d[a, 0]
-                dy = pos2d[b, 1] - pos2d[a, 1]
-                dist = math.hypot(dx, dy)
-                if dist < min_dist:
-                    if dist < 1e-4:
-                        ang = ((a * 7 + b * 13) % 360) * math.pi / 180.0
-                        ux, uy = math.cos(ang), math.sin(ang)
-                    else:
-                        ux, uy = dx / dist, dy / dist
-                    push = (min_dist - dist) * 0.35
-                    pos2d[a, 0] -= ux * push
-                    pos2d[a, 1] -= uy * push
-                    pos2d[b, 0] += ux * push
-                    pos2d[b, 1] += uy * push
-        # Soft radial containment within [6.0, 44.0]
-        for a in range(k_valid):
-            r = math.hypot(pos2d[a, 0], pos2d[a, 1])
-            if r < 6.0:
-                if r < 1e-4:
-                    ang = (a * 2.39996323)
-                    pos2d[a, 0], pos2d[a, 1] = math.cos(ang) * 6.0, math.sin(ang) * 6.0
-                else:
-                    s_in = (r + (6.0 - r) * 0.35) / r
-                    pos2d[a] *= s_in
-            elif r > 44.0:
-                s_out = (r - (r - 44.0) * 0.35) / r
-                pos2d[a] *= s_out
-
-    for a in range(k_valid):
-        r = math.hypot(pos2d[a, 0], pos2d[a, 1])
-        if r > 44.0:
-            pos2d[a] *= 44.0 / r
-        elif r < 6.0 and r > 1e-4:
-            pos2d[a] *= 6.0 / r
-
-    # Staggered island heights cy in [14.0, 24.5]
-    counts_log = [math.log1p(len(cluster_idxs[c])) for c in valid_c_ids]
-    min_cl, max_cl = min(counts_log), max(counts_log)
-    span_cl = (max_cl - min_cl) or 1.0
-    cluster_centers = {}
-    for rank, c in enumerate(valid_c_ids):
-        norm_c = (counts_log[rank] - min_cl) / span_cl
-        stagger = ((rank % 3) - 1) * 1.9
-        cy = max(14.0, min(24.5, 16.0 + norm_c * 6.5 + stagger))
-        cluster_centers[c] = (float(pos2d[rank, 0]), float(cy), float(pos2d[rank, 1]))
-
-    # 2. Build distinctive c-TF-IDF labels, pod coords, and curated tether_members
-    clusters = []
-    used_labels = set()
-    c_sim_mat = C_mat @ C_mat.T
-    c_id_to_pos = {c: idx for idx, c in enumerate(valid_c_ids)}
-
+    labels = {}
+    label_tokens = {}
+    used = set()
     for c in valid_c_ids:
         idxs = cluster_idxs[c]
-        cx, cy, cz = cluster_centers[c]
         c_freq = cf[c]
         scored = []
         for tok, cnt in c_freq.items():
@@ -652,13 +703,331 @@ def compute_semantic_layout(nodes, max_vocab=6000, svd_dims=24):
 
         nice = [format_term_title(t) for t in chosen[:2]]
         label = " & ".join(nice) if len(nice) == 2 else (nice[0] if nice else f"Topic {c}")
-        if label in used_labels and len(chosen) >= 3:
+        if label in used and len(chosen) >= 3:
             label = " · ".join(format_term_title(t) for t in chosen[:3])
-        if label in used_labels:
+            tok_set = set(chosen[:3])
+        else:
+            tok_set = set(chosen[:2])
+        if label in used:
             label = f"{label} ({len(idxs)})"
-        used_labels.add(label)
+        used.add(label)
+        labels[c] = label
+        label_tokens[c] = tok_set
+    return labels, label_tokens
 
-        # Pod horizontal offsets from residual SVD + golden-angle spread
+
+def _merge_duplicate_clusters(valid_c_ids, cluster_idxs, centroids, cf, emb):
+    """Merge non-routine clusters with label Jaccard >= 0.5 or centroid cosine >= 0.85."""
+    valid_c_ids = list(valid_c_ids)
+    for _ in range(len(valid_c_ids)):
+        if len(valid_c_ids) < 2:
+            break
+        cluster_df = Counter()
+        for c in valid_c_ids:
+            for tok in cf[c]:
+                cluster_df[tok] += 1
+        _labels, label_tokens = _compute_ctfidf_labels(valid_c_ids, cluster_idxs, cf, cluster_df)
+
+        best_pair = None
+        best_score = -1.0
+        for i, a in enumerate(valid_c_ids):
+            toks_a = label_tokens[a]
+            for b in valid_c_ids[i + 1:]:
+                toks_b = label_tokens[b]
+                union = toks_a | toks_b
+                jaccard = (len(toks_a & toks_b) / len(union)) if union else 0.0
+                cos = float(np.dot(centroids[a], centroids[b]))
+                if jaccard >= 0.5 or cos >= 0.85:
+                    score = max(jaccard, cos)
+                    if score > best_score:
+                        best_score = score
+                        best_pair = (a, b)
+
+        if best_pair is None:
+            break
+        a, b = best_pair
+        merged_idxs = np.concatenate([cluster_idxs[a], cluster_idxs[b]])
+        cluster_idxs[a] = merged_idxs
+        mean_vec = emb[merged_idxs].mean(axis=0)
+        norm = np.linalg.norm(mean_vec)
+        centroids[a] = mean_vec / (norm if norm > 0 else 1.0)
+        cf[a] = cf[a] + cf[b]
+        valid_c_ids.remove(b)
+        del cluster_idxs[b]
+        del cf[b]
+
+    cluster_df = Counter()
+    for c in valid_c_ids:
+        for tok in cf[c]:
+            cluster_df[tok] += 1
+    labels, _ = _compute_ctfidf_labels(valid_c_ids, cluster_idxs, cf, cluster_df)
+    return valid_c_ids, labels
+
+
+def _curated_tether_members(by_agent_nodes, limit=12):
+    for ag in by_agent_nodes:
+        by_agent_nodes[ag].sort(key=lambda item: (item[0], item[1]), reverse=True)
+    tether_members = []
+    ag_keys = sorted(by_agent_nodes.keys(), key=lambda ag: -len(by_agent_nodes[ag]))
+    cursor = 0
+    while len(tether_members) < limit:
+        added = False
+        for ag in ag_keys:
+            lst = by_agent_nodes[ag]
+            if cursor < len(lst):
+                tether_members.append(lst[cursor][2])
+                added = True
+                if len(tether_members) >= limit:
+                    break
+        if not added:
+            break
+        cursor += 1
+    return tether_members
+
+
+def _populate_cluster_nodes(member_nodes, cluster_id, center_xyz, local_xy=None):
+    cx, cy, cz = center_xyz
+    m = len(member_nodes)
+    pod_r = min(6.2, 2.4 + math.sqrt(m) * 0.24)
+    log_sizes = [math.log1p(max(0, node["size"])) for node in member_nodes]
+    s_min, s_max = min(log_sizes), max(log_sizes)
+    s_span = (s_max - s_min) or 1.0
+
+    agents_count = Counter()
+    by_agent_nodes = {}
+    member_ids = []
+    min_s, max_s = float("inf"), 0.0
+    for local_k, node in enumerate(member_nodes):
+        node["cluster_id"] = cluster_id
+        member_ids.append(node["id"])
+        agents_count[node["agent"]] += 1
+        by_agent_nodes.setdefault(node["agent"], []).append((node["size"], node["end"], node["id"]))
+        min_s = min(min_s, node["start"])
+        max_s = max(max_s, node["end"])
+
+        golden = local_k * 2.39996323
+        jitter_r = 0.28 + 0.72 * ((local_k % 7) / 6.0)
+        rx = float(local_xy[local_k, 0]) * (pod_r * 0.68) if local_xy is not None else 0.0
+        rz = float(local_xy[local_k, 1]) * (pod_r * 0.68) if local_xy is not None else 0.0
+        lx = rx + math.cos(golden) * (pod_r * 0.32 * jitter_r)
+        lz = rz + math.sin(golden) * (pod_r * 0.32 * jitter_r)
+        size_norm = (log_sizes[local_k] - s_min) / s_span
+        sy = cy - 4.0 - (1.0 - size_norm) * 6.8
+
+        node["sx"] = round(cx + lx, 3)
+        node["sy"] = round(sy, 3)
+        node["sz"] = round(cz + lz, 3)
+
+    tether_members = _curated_tether_members(by_agent_nodes, limit=12)
+    return member_ids, agents_count, tether_members, min_s, max_s
+
+
+def _repel_island_centers(pos2d):
+    k_all = len(pos2d)
+    if k_all == 0:
+        return pos2d
+    radii = np.linalg.norm(pos2d, axis=1)
+    pct = float(np.percentile(radii, 95)) if k_all > 0 else 1.0
+    r_scale = 34.0 / (pct or 1.0)
+    pos2d = pos2d * r_scale
+
+    min_dist = 15.5
+    for _it in range(150):
+        for a in range(k_all):
+            for b in range(a + 1, k_all):
+                dx = pos2d[b, 0] - pos2d[a, 0]
+                dy = pos2d[b, 1] - pos2d[a, 1]
+                dist = math.hypot(dx, dy)
+                if dist < min_dist:
+                    if dist < 1e-4:
+                        ang = ((a * 7 + b * 13) % 360) * math.pi / 180.0
+                        ux, uy = math.cos(ang), math.sin(ang)
+                    else:
+                        ux, uy = dx / dist, dy / dist
+                    push = (min_dist - dist) * 0.35
+                    pos2d[a, 0] -= ux * push
+                    pos2d[a, 1] -= uy * push
+                    pos2d[b, 0] += ux * push
+                    pos2d[b, 1] += uy * push
+        for a in range(k_all):
+            r = math.hypot(pos2d[a, 0], pos2d[a, 1])
+            if r < 6.0:
+                if r < 1e-4:
+                    ang = a * 2.39996323
+                    pos2d[a, 0], pos2d[a, 1] = math.cos(ang) * 6.0, math.sin(ang) * 6.0
+                else:
+                    pos2d[a] *= (r + (6.0 - r) * 0.35) / r
+            elif r > 44.0:
+                pos2d[a] *= (r - (r - 44.0) * 0.35) / r
+
+    for a in range(k_all):
+        r = math.hypot(pos2d[a, 0], pos2d[a, 1])
+        if r > 44.0:
+            pos2d[a] *= 44.0 / r
+        elif r < 6.0 and r > 1e-4:
+            pos2d[a] *= 6.0 / r
+    return pos2d
+
+
+def compute_semantic_layout(nodes, max_vocab=6000, svd_dims=24, use_llm=True):
+    """Compute TF-IDF + SVD embeddings, constellation island 3D coords, pod edges, and clusters."""
+    if not nodes:
+        return [], []
+
+    non_routine_nodes, routine_nodes = RoutineQuarantine().partition(nodes)
+    n_nr = len(non_routine_nodes)
+
+    valid_c_ids = []
+    cluster_idxs = {}
+    centroids = {}
+    cf = {}
+    labels_by_c = {}
+    emb = None
+
+    if n_nr > 0:
+        docs = []
+        df = Counter()
+        for node in non_routine_nodes:
+            text = " ".join([
+                node["title"],
+                node["title"],  # up-weight title
+                node["project"],
+                " ".join(node.get("tags") or []),
+                node["summary"],
+            ])
+            toks = tokenize(text)
+            docs.append(toks)
+            for tok in set(toks):
+                df[tok] += 1
+
+        max_df = max(2, int(n_nr * 0.45))
+        vocab_items = [(tok, cnt) for tok, cnt in df.items() if 2 <= cnt <= max_df]
+        vocab_items.sort(key=lambda x: x[1], reverse=True)
+        vocab = {tok: idx for idx, (tok, _) in enumerate(vocab_items[:max_vocab])}
+        v_size = len(vocab)
+
+        if v_size >= 4 and n_nr >= 4:
+            rows, cols, vals = [], [], []
+            for i, toks in enumerate(docs):
+                tf = Counter(t for t in toks if t in vocab)
+                if not tf:
+                    continue
+                for tok, cnt in tf.items():
+                    j = vocab[tok]
+                    idf = math.log((1.0 + n_nr) / (1.0 + df[tok])) + 1.0
+                    rows.append(i)
+                    cols.append(j)
+                    vals.append((1.0 + math.log(cnt)) * idf)
+
+            mat = sparse.csr_matrix((vals, (rows, cols)), shape=(n_nr, v_size), dtype=np.float32)
+            k = min(svd_dims, min(mat.shape) - 1)
+            if k >= 2:
+                u, s, _vt = svds(mat, k=k)
+                order = np.argsort(s)[::-1]
+                u = u[:, order]
+                s = s[order]
+                emb = u * s
+                norms = np.linalg.norm(emb, axis=1, keepdims=True)
+                norms[norms == 0] = 1.0
+                emb = emb / norms
+
+                num_clusters = min(20, max(12, n_nr // 280))
+                num_clusters = min(num_clusters, n_nr)
+                rng = np.random.default_rng(42)
+                c_vecs = emb[rng.choice(n_nr, size=num_clusters, replace=False)].copy()
+                assign = np.zeros(n_nr, dtype=np.int32)
+                for _ in range(10):
+                    assign = np.argmax(emb @ c_vecs.T, axis=1)
+                    for c in range(len(c_vecs)):
+                        mask = assign == c
+                        if np.any(mask):
+                            mean_vec = emb[mask].mean(axis=0)
+                            norm = np.linalg.norm(mean_vec)
+                            c_vecs[c] = mean_vec / (norm if norm > 0 else 1.0)
+
+                for c in range(len(c_vecs)):
+                    idxs = np.where(assign == c)[0]
+                    if len(idxs) < 3:
+                        continue
+                    valid_c_ids.append(c)
+                    cluster_idxs[c] = idxs
+                    centroids[c] = c_vecs[c]
+                    c_freq = Counter()
+                    for idx in idxs:
+                        node = non_routine_nodes[int(idx)]
+                        uni = set(tokenize(
+                            " ".join([node["title"], node["title"], node["project"], " ".join(node.get("tags") or [])]),
+                            unigrams_only=True,
+                        ))
+                        for tok in uni:
+                            c_freq[tok] += 1
+                    cf[c] = c_freq
+
+                if valid_c_ids:
+                    valid_c_ids, labels_by_c = _merge_duplicate_clusters(
+                        valid_c_ids, cluster_idxs, centroids, cf, emb
+                    )
+
+    routine_cid = (max(valid_c_ids) + 1) if valid_c_ids else 0
+    all_c_ids = list(valid_c_ids) + ([routine_cid] if routine_nodes else [])
+    if not all_c_ids:
+        for idx, node in enumerate(nodes):
+            angle = (idx / max(1, len(nodes))) * math.pi * 2
+            node["sx"] = round(math.cos(angle) * 28.0, 3)
+            node["sy"] = round(math.log1p(max(0, node["size"])) * 3.0, 3)
+            node["sz"] = round(math.sin(angle) * 28.0, 3)
+            node["cluster_id"] = 0
+        return [], []
+
+    # 1. Force-repelled 2D island centers
+    k_nr = len(valid_c_ids)
+    if k_nr > 0:
+        C_mat = np.stack([centroids[c] for c in valid_c_ids], axis=0)
+        C_centered = C_mat - C_mat.mean(axis=0, keepdims=True)
+        if k_nr >= 3 and C_centered.shape[1] >= 2:
+            u_c, s_c, _ = np.linalg.svd(C_centered, full_matrices=False)
+            pos2d_nr = (u_c[:, :2] * s_c[:2]).astype(np.float64)
+        else:
+            pos2d_nr = np.array([
+                [math.cos(i * 2.0 * math.pi / k_nr), math.sin(i * 2.0 * math.pi / k_nr)]
+                for i in range(k_nr)
+            ], dtype=np.float64)
+        if routine_nodes:
+            pos2d = np.vstack([pos2d_nr, np.array([[0.0, 0.0]], dtype=np.float64)])
+        else:
+            pos2d = pos2d_nr
+    else:
+        C_mat = None
+        pos2d = np.array([[18.0, 0.0]], dtype=np.float64)
+
+    pos2d = _repel_island_centers(pos2d)
+
+    # Staggered island heights cy in [14.0, 24.5]
+    counts_log = [
+        math.log1p(len(cluster_idxs[c]) if c in cluster_idxs else len(routine_nodes))
+        for c in all_c_ids
+    ]
+    min_cl, max_cl = min(counts_log), max(counts_log)
+    span_cl = (max_cl - min_cl) or 1.0
+    cluster_centers = {}
+    for rank, c in enumerate(all_c_ids):
+        norm_c = (counts_log[rank] - min_cl) / span_cl
+        stagger = ((rank % 3) - 1) * 1.9
+        cy = max(14.0, min(24.5, 16.0 + norm_c * 6.5 + stagger))
+        cluster_centers[c] = (float(pos2d[rank, 0]), float(cy), float(pos2d[rank, 1]))
+
+    # 2. Build cluster records (non-routine + optional quarantined routine cluster)
+    clusters = []
+    role_classifier = ClusterRoleClassifier()
+    namer = ClusterNamer(enabled=use_llm)
+    c_sim_mat = (C_mat @ C_mat.T) if C_mat is not None else None
+    c_id_to_pos = {c: idx for idx, c in enumerate(valid_c_ids)}
+
+    for c in valid_c_ids:
+        idxs = cluster_idxs[c]
+        cx, cy, cz = cluster_centers[c]
+        member_nodes = [non_routine_nodes[int(idx)] for idx in idxs]
+
         sub_emb = emb[idxs]
         res = sub_emb - centroids[c]
         if len(idxs) >= 3 and res.shape[1] >= 2:
@@ -669,57 +1038,14 @@ def compute_semantic_layout(nodes, max_vocab=6000, svd_dims=24):
         else:
             local_xy = np.zeros((len(idxs), 2), dtype=np.float64)
 
-        pod_r = min(6.2, 2.4 + math.sqrt(len(idxs)) * 0.24)
-        log_sizes = [math.log1p(max(0, nodes[int(idx)]["size"])) for idx in idxs]
-        s_min, s_max = min(log_sizes), max(log_sizes)
-        s_span = (s_max - s_min) or 1.0
+        member_ids, agents_count, tether_members, min_s, max_s = _populate_cluster_nodes(
+            member_nodes, c, (cx, cy, cz), local_xy=local_xy
+        )
 
-        agents_count = Counter()
-        by_agent_nodes = {}
-        member_ids = []
-        min_s, max_s = float("inf"), 0.0
-        for local_k, idx_np in enumerate(idxs):
-            idx = int(idx_np)
-            node = nodes[idx]
-            node["cluster_id"] = c
-            member_ids.append(node["id"])
-            agents_count[node["agent"]] += 1
-            by_agent_nodes.setdefault(node["agent"], []).append((node["size"], node["end"], node["id"]))
-            min_s = min(min_s, node["start"])
-            max_s = max(max_s, node["end"])
+        fallback_label = labels_by_c[c]
+        label = namer.name_cluster(member_nodes, fallback_label)
+        role = role_classifier.classify(member_nodes, min_s, max_s, label=label)
 
-            # Golden-angle micro-spread ensures duplicate embeddings separate cleanly
-            golden = local_k * 2.39996323
-            jitter_r = 0.28 + 0.72 * ((local_k % 7) / 6.0)
-            lx = float(local_xy[local_k, 0]) * (pod_r * 0.68) + math.cos(golden) * (pod_r * 0.32 * jitter_r)
-            lz = float(local_xy[local_k, 1]) * (pod_r * 0.68) + math.sin(golden) * (pod_r * 0.32 * jitter_r)
-            size_norm = (log_sizes[local_k] - s_min) / s_span
-            sy = cy - 4.0 - (1.0 - size_norm) * 6.8
-
-            node["sx"] = round(cx + lx, 3)
-            node["sy"] = round(sy, 3)
-            node["sz"] = round(cz + lz, 3)
-
-        # Curated tether_members: up to 12 diverse members balanced across agents
-        for ag in by_agent_nodes:
-            by_agent_nodes[ag].sort(key=lambda item: (item[0], item[1]), reverse=True)
-        tether_members = []
-        ag_keys = sorted(by_agent_nodes.keys(), key=lambda ag: -len(by_agent_nodes[ag]))
-        cursor = 0
-        while len(tether_members) < 12:
-            added = False
-            for ag in ag_keys:
-                lst = by_agent_nodes[ag]
-                if cursor < len(lst):
-                    tether_members.append(lst[cursor][2])
-                    added = True
-                    if len(tether_members) >= 12:
-                        break
-            if not added:
-                break
-            cursor += 1
-
-        # Top-2 semantic bridges to other clusters
         pos_c = c_id_to_pos[c]
         sims_c = [
             (float(c_sim_mat[pos_c, c_id_to_pos[other_c]]), other_c)
@@ -735,6 +1061,7 @@ def compute_semantic_layout(nodes, max_vocab=6000, svd_dims=24):
         clusters.append({
             "id": f"idea:{c}",
             "label": label,
+            "role": role,
             "count": int(len(idxs)),
             "agents": dict(agents_count),
             "start": round(min_s, 3),
@@ -745,6 +1072,29 @@ def compute_semantic_layout(nodes, max_vocab=6000, svd_dims=24):
             "members": member_ids[:40],
             "tether_members": tether_members,
             "bridges": bridges,
+        })
+
+    namer.save_cache()
+
+    if routine_nodes:
+        cx, cy, cz = cluster_centers[routine_cid]
+        member_ids, agents_count, tether_members, min_s, max_s = _populate_cluster_nodes(
+            routine_nodes, routine_cid, (cx, cy, cz), local_xy=None
+        )
+        clusters.append({
+            "id": f"idea:{routine_cid}",
+            "label": "Automated Ops & Routines",
+            "role": "Routine",
+            "count": int(len(routine_nodes)),
+            "agents": dict(agents_count),
+            "start": round(min_s, 3),
+            "end": round(max_s, 3),
+            "x": round(cx, 3),
+            "y": round(cy, 3),
+            "z": round(cz, 3),
+            "members": member_ids[:40],
+            "tether_members": tether_members,
+            "bridges": [],
         })
 
     # Fallback coords for any outlier nodes not in a >=3 cluster
@@ -774,7 +1124,7 @@ def compute_semantic_layout(nodes, max_vocab=6000, svd_dims=24):
                 if sim < 0.60:
                     continue
                 j_global = int(idxs[int(local_j)])
-                a, b = nodes[i_global]["id"], nodes[j_global]["id"]
+                a, b = non_routine_nodes[i_global]["id"], non_routine_nodes[j_global]["id"]
                 pair = (a, b) if a < b else (b, a)
                 if pair not in seen_pairs:
                     seen_pairs.add(pair)
@@ -791,7 +1141,18 @@ def compute_semantic_layout(nodes, max_vocab=6000, svd_dims=24):
     return semantic_edges, clusters
 
 
-def main():
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Extract local-only semantic session + idea-cluster index.")
+    parser.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Skip local gateway ClusterNamer probe and keep cleaned c-TF-IDF labels.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
     t0 = time.time()
     now_ts = t0
     hermes_nodes, parent_links, delegation_links, hermes_skipped_empty = load_hermes_local(now_ts)
@@ -801,7 +1162,7 @@ def main():
 
     nodes = hermes_nodes + devin_nodes + claude_nodes + aside_nodes
     struct_edges, _ = build_edges(nodes, parent_links, delegation_links)
-    sem_edges, clusters = compute_semantic_layout(nodes)
+    sem_edges, clusters = compute_semantic_layout(nodes, use_llm=not args.no_llm)
     edges = struct_edges + sem_edges
 
     # Strip private helper keys before writing

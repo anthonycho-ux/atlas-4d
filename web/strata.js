@@ -9,6 +9,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { SessionHighlight } from './session-highlight.js';
+import { MemoryField } from './memory-field.js';
 
 CameraControls.install({ THREE });
 
@@ -217,43 +218,80 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   rim.position.set(-60, 80, -40);
   scene.add(rim);
 
-  // ---- the strata walls (cutaway facing the camera) -----------------------
+  // ---- the strata walls: curved frosted memory racks (cutaway facing camera) ----
   const thetaStart = CAM_THETA + WEDGE / 2;
   const thetaLength = Math.PI * 2 - WEDGE;
   BANDS.forEach((b, i) => {
     const glow = ageFactor(i);
     const color = new THREE.Color(b.hex);
     const wall = new THREE.Mesh(
-      new THREE.CylinderGeometry(R, R * 1.015, b.h - 0.08, 128, 1, true, thetaStart, thetaLength),
+      new THREE.CylinderGeometry(R, R * 1.008, b.h - 0.16, 128, 6, true, thetaStart, thetaLength),
       new THREE.MeshStandardMaterial({
         map: rockTexture(b.hex, i),
-        color: '#ffffff',
+        color: '#f2c88c',
         emissive: color,
-        emissiveIntensity: 0.14 + glow * glow * 0.34,
-        roughness: 0.95,
-        metalness: 0.0,
-        side: THREE.DoubleSide
+        emissiveIntensity: 0.06 + glow * 0.14,
+        roughness: 0.42,
+        metalness: 0.08,
+        transparent: true,
+        opacity: 0.24 + glow * 0.22,
+        side: THREE.DoubleSide,
+        depthWrite: false
       })
     );
     wall.position.y = b.top - b.h / 2;
     scene.add(wall);
 
-    // Bright seam along the top of each layer, like a lit bedding plane.
+    // Subtle recessed ledge at the top of each rack tier.
+    const ledge = new THREE.Mesh(
+      new THREE.RingGeometry(R - 0.55, R + 0.15, 128, 1, thetaStart, thetaLength),
+      new THREE.MeshStandardMaterial({
+        color: '#2c1f14',
+        emissive: color,
+        emissiveIntensity: 0.05 + glow * 0.08,
+        roughness: 0.55,
+        metalness: 0.25,
+        transparent: true,
+        opacity: 0.58,
+        side: THREE.DoubleSide
+      })
+    );
+    ledge.rotation.x = -Math.PI / 2;
+    ledge.position.y = b.top - 0.05;
+    scene.add(ledge);
+
+    // Warm shadow seam between weeks (zero blown-out white glare).
+    const shadowSeam = new THREE.Mesh(
+      new THREE.CylinderGeometry(R + 0.04, R + 0.04, 0.14, 128, 1, true, thetaStart, thetaLength),
+      new THREE.MeshStandardMaterial({
+        color: '#140c06',
+        emissive: '#261408',
+        emissiveIntensity: 0.12,
+        roughness: 0.7,
+        transparent: true,
+        opacity: 0.78,
+        side: THREE.DoubleSide
+      })
+    );
+    shadowSeam.position.y = b.top;
+    scene.add(shadowSeam);
+
+    // Soft amber rim line along the bedding plane.
     const pts = [];
     for (let k = 0; k <= 128; k += 1) {
       const th = thetaStart + (k / 128) * thetaLength;
-      pts.push(new THREE.Vector3(Math.sin(th) * (R - 0.05), b.top, Math.cos(th) * (R - 0.05)));
+      pts.push(new THREE.Vector3(Math.sin(th) * (R - 0.52), b.top - 0.04, Math.cos(th) * (R - 0.52)));
     }
     const seam = new THREE.Line(
       new THREE.BufferGeometry().setFromPoints(pts),
-      new THREE.LineBasicMaterial({ color: color.clone().multiplyScalar(0.6 + glow * 1.6), transparent: true, opacity: 0.85, toneMapped: false })
+      new THREE.LineBasicMaterial({ color: color.clone().multiplyScalar(0.45 + glow * 0.45), transparent: true, opacity: 0.38 })
     );
     scene.add(seam);
 
     // Faint horizontal sediment plane through the interior.
     const plane = new THREE.Mesh(
-      new THREE.CircleGeometry(R - 0.3, 96, thetaStart, thetaLength),
-      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.025 + glow * 0.035, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.CircleGeometry(R - 0.6, 96, thetaStart, thetaLength),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.018 + glow * 0.024, side: THREE.DoubleSide, depthWrite: false })
     );
     plane.rotation.x = -Math.PI / 2;
     plane.rotation.z = 0;
@@ -293,193 +331,21 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     scene.add(scar);
   }
 
-  // ---- sessions: memory orbs (Inside Out primitive) -----------------------
-  // Each session is a glassy orb with the memory swirling inside. Hue encodes
-  // agent/topic (core-emotion color); swirl speed + luminance encode aliveness;
-  // both dim with age. One InstancedMesh with a custom shader for all sessions.
+  // ---- sessions: MemoryField (3 InstancedMeshes: Marble, Crystal, Cube) ----
   const k = 0.95;
-  const pos = new Float32Array(nodes.length * 3);
-  const sessionTargets = new Map();
-
-  const orbVertex = /* glsl */`
-    // instanceColor is injected into the prefix for InstancedMesh; do not redeclare.
-    attribute float aLive;      // 1 = swirling live, 0 = dormant
-    attribute float aSeed;
-    varying vec3 vColor;
-    varying vec3 vNormalW;
-    varying vec3 vViewW;
-    varying vec3 vPosLocal;
-    varying float vLive;
-    varying float vSeed;
-    void main() {
-      vColor = instanceColor;
-      vLive = aLive;
-      vSeed = aSeed;
-      vPosLocal = position;
-      vec4 worldPos = instanceMatrix * vec4(position, 1.0);
-      vec4 mvPosition = modelViewMatrix * worldPos;
-      vNormalW = normalize(mat3(instanceMatrix) * normal);
-      vViewW = -mvPosition.xyz;
-      gl_Position = projectionMatrix * mvPosition;
-    }
-  `;
-  const orbFragment = /* glsl */`
-    precision highp float;
-    uniform float uTime;
-    varying vec3 vColor;
-    varying vec3 vNormalW;
-    varying vec3 vViewW;
-    varying vec3 vPosLocal;
-    varying float vLive;
-    varying float vSeed;
-
-    // Cheap value noise for the internal memory swirl.
-    float hash(vec3 p) {
-      p = fract(p * 0.3183099 + 0.1);
-      p *= 17.0;
-      return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
-    }
-    float noise(vec3 x) {
-      vec3 i = floor(x);
-      vec3 f = fract(x);
-      f = f * f * (3.0 - 2.0 * f);
-      return mix(
-        mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
-        mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y),
-        f.z);
-    }
-    // detail-scaled fbm: near orbs get full octaves, far orbs fewer.
-    float fbmLod(vec3 p, float octaves) {
-      float v = 0.0, a = 0.5;
-      for (int i = 0; i < 3; i++) {
-        if (float(i) >= octaves) break;
-        v += a * noise(p); p *= 2.1; a *= 0.5;
-      }
-      return v;
-    }
-
-    void main() {
-      vec3 N = normalize(vNormalW);
-      vec3 V = normalize(vViewW);
-      float ndv = abs(dot(N, V));
-      float fresnel = pow(1.0 - ndv, 2.4);
-      float dist = length(vViewW);
-
-      // ---- hard dynamic-detail branch --------------------------------------
-      // Only orbs within NEAR_DIST pay for the noise-based memory swirl. All
-      // farther orbs render as a cheap radial glow — zero noise evaluation.
-      // This is the main frame-rate lever: at any moment most orbs are far.
-      float core = smoothstep(0.65, 0.0, length(vPosLocal));
-
-      if (dist > 14.0) {
-        // FAR: soft glowing marble. Cheap radial falloff + faint fresnel rim.
-        // dim distant orbs more so dense regions don't white-out from overdraw.
-        float glow = core * 0.55 + fresnel * 0.3;
-        vec3 col = vColor * glow;
-        float a = clamp(glow, 0.04, 0.62);
-        a *= smoothstep(0.7, 2.2, dist); // dissolve when you fly right up to it
-        gl_FragColor = vec4(col, a);
-        return;
-      }
-
-      // NEAR: full Inside Out memory orb. detail 1 (touching) → 0 (at 14).
-      float detail = 1.0 - smoothstep(2.5, 14.0, dist);
-      float octaves = mix(1.0, 3.0, detail);
-      float swirlScale = mix(2.0, 3.4, detail);
-
-      float swirlSpeed = mix(0.12, 0.9, vLive);
-      float ang = uTime * swirlSpeed * (0.6 + vSeed * 0.8) + vSeed * 40.0;
-      float ca = cos(ang), sa = sin(ang);
-      vec3 lp = vPosLocal;
-      lp.xz = mat2(ca, -sa, sa, ca) * lp.xz;
-      vec3 warp = vec3(fbmLod(lp * 2.0 + vSeed * 7.0, octaves), fbmLod(lp * 2.0 + 3.7, octaves), fbmLod(lp * 2.0 + 9.1, octaves));
-      float mem = fbmLod(lp * swirlScale + warp * mix(0.6, 1.7, detail) + vec3(0.0, uTime * swirlSpeed * 0.35, 0.0), octaves);
-      mem = smoothstep(mix(0.42, 0.26, detail), 0.85, mem);
-      float memCore = core * mix(0.55, 0.95, detail);
-
-      float pulse = mix(1.0, 1.0 + 0.25 * sin(uTime * 2.2 + vSeed * 30.0), vLive);
-      vec3 memoryGlow = vColor * (mem * mix(0.8, 1.3, detail) + memCore) * pulse;
-      vec3 shell = vColor * fresnel * mix(0.5, 0.95, detail) + vec3(1.0) * pow(fresnel, 3.5) * mix(0.2, 0.55, detail);
-
-      vec3 col = memoryGlow + shell;
-      float alpha = clamp(mem * 0.9 + memCore * 0.7 + fresnel * mix(0.35, 0.55, detail), 0.12, 1.0);
-      // very-near fade: orbs you are about to touch dissolve instead of
-      // engulfing the camera, so you can fly up to / through them without
-      // the screen whiting out.
-      alpha *= smoothstep(0.7, 2.2, dist);
-      gl_FragColor = vec4(col, alpha);
-    }
-  `;
-
-  // low tessellation is fine — fresnel reads as a sphere even at low poly,
-  // and lower poly = less vertex cost × 5151 instances
-  const orbGeo = new THREE.SphereGeometry(1, 12, 9);
-  const orbCount = nodes.length;
-  // per-instance attributes: live flag + random seed (color comes via instanceColor)
-  const aLive = new Float32Array(orbCount);
-  const aSeed = new Float32Array(orbCount);
-
-  const orbMat = new THREE.ShaderMaterial({
-    vertexShader: orbVertex,
-    fragmentShader: orbFragment,
-    uniforms: { uTime: { value: 0 } },
-    transparent: true,
-    depthWrite: true,
-    blending: THREE.NormalBlending
+  let colorMode = 'value';
+  const memoryField = new MemoryField(scene, nodes, {
+    now,
+    bands: BANDS,
+    bandIndex,
+    yForTime,
+    ageFactor,
+    agentHex: AGENT_HEX,
+    radius: R,
+    hash01,
+    colorMode
   });
-  const emberMesh = new THREE.InstancedMesh(orbGeo, orbMat, orbCount);
-
-  const m = new THREE.Matrix4();
-  const q = new THREE.Quaternion();
-  const sc = new THREE.Vector3();
-  const v = new THREE.Vector3();
-  const col = new THREE.Color();
-  const liveFlags = new Uint8Array(nodes.length);
-  nodes.forEach((n, i) => {
-    // spread wider than the raw semantic coords so neighboring orbs stay
-    // individually resolvable (recognizability over density).
-    let x = (Number.isFinite(n.sx) ? n.sx : 0) * 1.2;
-    let z = (Number.isFinite(n.sz) ? n.sz : 0) * 1.2;
-    x += (hash01(n.id, 3) - 0.5) * 2.6;
-    z += (hash01(n.id, 5) - 0.5) * 2.6;
-    const r = Math.hypot(x, z);
-    const maxR = R - 2.5;
-    if (r > maxR) { x *= maxR / r; z *= maxR / r; }
-    const bi = bandIndex(n.start);
-    BANDS[bi].count += 1;
-    const y = yForTime(n.start) - (hash01(n.id, 7) * 0.25);
-    pos[i * 3] = x; pos[i * 3 + 1] = y; pos[i * 3 + 2] = z;
-    const size = 0.5 + Math.log1p(Math.max(0, n.size)) * 0.13;
-    sessionTargets.set(String(n.id), {
-      id: String(n.id),
-      node: n,
-      position: new THREE.Vector3(x, y, z),
-      size
-    });
-    v.set(x, y, z); sc.setScalar(size); m.compose(v, q, sc);
-    emberMesh.setMatrixAt(i, m);
-
-    // aliveness: live sessions swirl fully; age dims both hue & motion
-    const isLive = n.live ? 1 : 0;
-    liveFlags[i] = isLive;
-    const glow = ageFactor(bi);
-    // recency-weighted aliveness: this week still churns a little
-    const churn = isLive ? 1.0 : (bi === 0 ? 0.45 : Math.max(0.04, glow * 0.3));
-    aLive[i] = churn;
-    aSeed[i] = hash01(n.id, 13);
-
-    col.set(AGENT_HEX[n.agent] || '#ffffff').lerp(new THREE.Color(BANDS[bi].hex), 0.35);
-    col.multiplyScalar(bi === 0 ? 1.5 : 0.28 + glow * 0.72);
-    emberMesh.setColorAt(i, col);
-  });
-  orbGeo.setAttribute('aLive', new THREE.InstancedBufferAttribute(aLive, 1));
-  orbGeo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(aSeed, 1));
-  emberMesh.instanceMatrix.needsUpdate = true;
-  emberMesh.instanceColor.needsUpdate = true;
-  emberMesh.frustumCulled = false;
-  scene.add(emberMesh);
-  // Baseline orb colors: citation highlighting restores from this buffer.
-  const baseOrbColors = emberMesh.instanceColor ? emberMesh.instanceColor.array.slice() : null;
+  const pos = memoryField.positions;
   const sessionHighlight = new SessionHighlight(scene);
 
   // ---- the river of now ---------------------------------------------------
@@ -517,23 +383,48 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   }
   updateSparks(1.7);
 
-  // ---- idea spires: crystals rising through the years they span ----------
+  // ---- idea spires: tapered translucent Core Memory Pedestals ----------
   const byCluster = new Map();
+  const clusterEndTimes = new Map();
   nodes.forEach((n) => {
     if (n.cluster_id === undefined) return;
-    if (!byCluster.has(n.cluster_id)) byCluster.set(n.cluster_id, []);
+    if (!byCluster.has(n.cluster_id)) {
+      byCluster.set(n.cluster_id, []);
+      clusterEndTimes.set(n.cluster_id, []);
+    }
     byCluster.get(n.cluster_id).push(n.start);
+    clusterEndTimes.get(n.cluster_id).push(n.end || n.start);
   });
+  function computeLifecycle(starts, ends, fallbackStart, fallbackEnd) {
+    const minStart = starts && starts.length ? Math.min(...starts) : Number(fallbackStart || now);
+    const maxEnd = ends && ends.length ? Math.max(...ends) : Number(fallbackEnd || minStart);
+    const activeDays = Math.max(0, (now - maxEnd) / 86400);
+    const spanDays = Math.max(0, (maxEnd - minStart) / 86400);
+    if (activeDays <= 7) return spanDays < 21 ? 'Emerging' : 'Peaking';
+    if (activeDays <= 30) return 'Cooling';
+    return 'Dormant';
+  }
   const spireMeshes = [];
-  const crystalMat = new THREE.MeshStandardMaterial({
-    color: '#ffdf8a', emissive: '#c08a2a', emissiveIntensity: 0.85,
-    roughness: 0.18, metalness: 0.35, transparent: true, opacity: 0.62, flatShading: true
+  const pedestalMat = new THREE.MeshStandardMaterial({
+    color: '#f5c978', emissive: '#b87a24', emissiveIntensity: 0.35,
+    roughness: 0.22, metalness: 0.18, transparent: true, opacity: 0.38,
+    depthWrite: false, flatShading: true
+  });
+  const innerCoreMat = new THREE.MeshStandardMaterial({
+    color: '#ffd27a', emissive: '#e09a38', emissiveIntensity: 0.55,
+    roughness: 0.35, transparent: true, opacity: 0.45, depthWrite: false
+  });
+  const baseRingMat = new THREE.MeshStandardMaterial({
+    color: '#4d351b', emissive: '#8f5d22', emissiveIntensity: 0.22,
+    roughness: 0.45, metalness: 0.3, transparent: true, opacity: 0.65
   });
   const clusterTargets = new Map();
   clusters.forEach((c) => {
     const clusterKey = String(c.id);
     const id = Number(clusterKey.replace(/^idea:/, ''));
     const ts = (byCluster.get(id) || []).sort((a, b) => a - b);
+    const ends = clusterEndTimes.get(id) || [];
+    const lifecycle = computeLifecycle(ts, ends, c.start, c.end);
     let x = (Number.isFinite(c.x) ? c.x : 0) * k;
     let z = (Number.isFinite(c.z) ? c.z : 0) * k;
     const r = Math.hypot(x, z); const maxR = R - 6;
@@ -545,6 +436,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
         target: new THREE.Vector3(x, y, z),
         height: 2.5,
         count: Number(c.count || 0),
+        lifecycle,
         userData: null
       });
       return;
@@ -555,34 +447,40 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     const yBot = yForTime(p10);
     const h = Math.max(2.5, yTop - yBot);
     const rad = 0.5 + Math.sqrt(ts.length) * 0.045;
-    const target = new THREE.Vector3(x, yBot + h + rad * 1.3, z);
+    const target = new THREE.Vector3(x, yBot + h + rad * 1.1, z);
     const targetInfo = {
       cluster: c,
       target,
-      height: h + rad * 2.6,
+      height: h + rad * 2.0,
       count: ts.length,
+      lifecycle,
       userData: null
     };
     clusterTargets.set(clusterKey, targetInfo);
     const g = new THREE.Group();
-    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(rad * 0.82, rad, h, 6), crystalMat);
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(rad * 0.55, rad * 1.15, h, 8), pedestalMat);
     shaft.position.y = yBot + h / 2;
-    const tip = new THREE.Mesh(new THREE.ConeGeometry(rad * 0.82, rad * 2.6, 6), crystalMat);
-    tip.position.y = yBot + h + rad * 1.3;
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(rad * 0.55, rad * 2.0, 8), pedestalMat);
+    tip.position.y = yBot + h + rad;
     const core = new THREE.Mesh(
-      new THREE.CylinderGeometry(rad * 0.18, rad * 0.18, h, 6),
-      new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffe9b0').multiplyScalar(1.6), toneMapped: false })
+      new THREE.CylinderGeometry(rad * 0.12, rad * 0.28, h * 0.92, 8),
+      innerCoreMat
     );
-    core.position.y = yBot + h / 2;
-    g.add(shaft, tip, core);
+    core.position.y = yBot + h * 0.48;
+    const baseRing = new THREE.Mesh(
+      new THREE.CylinderGeometry(rad * 1.35, rad * 1.5, 0.28, 8),
+      baseRingMat
+    );
+    baseRing.position.y = yBot + 0.14;
+    g.add(shaft, tip, core, baseRing);
     g.position.set(x, 0, z);
-    g.userData = { cluster: c, count: ts.length, from: p10, to: p95, target };
+    g.userData = { cluster: c, count: ts.length, from: p10, to: p95, target, lifecycle };
     targetInfo.userData = g.userData;
     scene.add(g);
     spireMeshes.push(shaft, tip);
     shaft.userData = tip.userData = g.userData;
     const lab = textSprite(c.label, '#ffe6b0', 0.72);
-    lab.position.set(x, yBot + h + rad * 2.6 + 1.4, z);
+    lab.position.set(x, yBot + h + rad * 2.0 + 1.4, z);
     scene.add(lab);
   });
 
@@ -733,7 +631,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
 
   function resolveSessionTarget(id) {
     const sid = String(id);
-    return liveSessionTargets.get(sid) || sessionTargets.get(sid) || null;
+    return liveSessionTargets.get(sid) || memoryField.getNodeTarget(sid) || null;
   }
 
   function clearLiveOrbs() {
@@ -754,7 +652,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     for (const raw of list) {
       if (!raw || raw.id === undefined || raw.id === null) continue;
       const sid = String(raw.id);
-      const isNew = !sessionTargets.has(sid);
+      const isNew = !memoryField.getNodeTarget(sid);
       const isLive = Boolean(raw.live);
       if (!isNew && !isLive) continue;
 
@@ -827,6 +725,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     if (window.atlasStrata) {
       window.atlasStrata.live = liveSessionTargets.size;
     }
+    memoryField.setLiveSessions(list);
     applyAgentFilter();
     if (staticMode && engineActive) drawOnce();
   }
@@ -844,9 +743,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   // Disabled-agent orbs are zero-scaled but can still produce hits; keep only
   // the first instance whose agent is enabled.
   function firstEnabledOrbHit() {
-    return ray.intersectObject(emberMesh, false).find(
-      (hit) => agentEnabled(nodes[hit.instanceId].agent)
-    ) || null;
+    return memoryField.raycast(ray);
   }
   function firstEnabledLiveHit() {
     if (!liveOrbPickMeshes.length) return null;
@@ -877,7 +774,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     } else if (best.kind === 'spire') {
       showClusterInfo(best.hit.object.userData);
     } else {
-      showSessionInfo(nodes[best.hit.instanceId]);
+      showSessionInfo(best.hit.node);
     }
   });
 
@@ -924,42 +821,8 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   function agentEnabled(agent) {
     return !agentFilter || agentFilter.has(agent);
   }
-  const _filterM = new THREE.Matrix4();
-  const _filterQ = new THREE.Quaternion();
-  const _filterS = new THREE.Vector3();
-  const _filterC = new THREE.Color();
   function applyAgentFilter() {
-    // A cited orb counts only when its agent is enabled (visible); otherwise
-    // the citation set has no effect on the scene at all.
-    let citedVisible = false;
-    if (sessionHighlight.ids.size) {
-      for (const id of sessionHighlight.ids) {
-        const target = resolveSessionTarget(id);
-        if (target && agentEnabled(target.node.agent)) { citedVisible = true; break; }
-      }
-    }
-    nodes.forEach((n, i) => {
-      const target = sessionTargets.get(String(n.id));
-      if (!target) return;
-      const enabled = agentEnabled(n.agent);
-      const scale = enabled ? target.size : 0;
-      _filterS.setScalar(scale);
-      _filterM.compose(target.position, _filterQ, _filterS);
-      emberMesh.setMatrixAt(i, _filterM);
-      if (baseOrbColors) {
-        _filterC.setRGB(baseOrbColors[i * 3], baseOrbColors[i * 3 + 1], baseOrbColors[i * 3 + 2]);
-        if (citedVisible) {
-          if (enabled && sessionHighlight.ids.has(String(n.id))) {
-            _filterC.lerp(sessionHighlight.accent, 0.55).multiplyScalar(1.35);
-          } else {
-            _filterC.multiplyScalar(0.58);
-          }
-        }
-        emberMesh.setColorAt(i, _filterC);
-      }
-    });
-    emberMesh.instanceMatrix.needsUpdate = true;
-    if (emberMesh.instanceColor) emberMesh.instanceColor.needsUpdate = true;
+    memoryField.setFilter(agentFilter, colorMode);
     for (const [agent, visuals] of agentVisuals) {
       for (const obj of visuals) obj.visible = agentEnabled(agent);
     }
@@ -984,7 +847,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     if (!engineActive) return;
     const dt = Math.min(0.05, clock.getDelta());
     const t = clock.getElapsedTime();
-    orbMat.uniforms.uTime.value = t;
+    memoryField.update(t);
     updateSparks(t);
     animateLiveOrbs(t);
     river.material.color.setRGB(0.79 + Math.sin(t * 1.4) * 0.04, 0.40 + Math.sin(t * 1.4) * 0.03, 0.09);
@@ -996,7 +859,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   }
   // One deterministic pose + immediate redraws for static captures.
   function drawOnce() {
-    orbMat.uniforms.uTime.value = 3.0; // fixed swirl phase for deterministic capture
+    memoryField.update(3.0); // fixed swirl phase for deterministic capture
     controls.update(0.05);
     updateDepthReadout();
     composer.render();
@@ -1052,6 +915,18 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       if (staticMode && engineActive) drawOnce();
     }
 
+    setColorMode(mode) {
+      if (mode !== 'value' && mode !== 'agent') return;
+      colorMode = mode;
+      memoryField.setColorMode(mode);
+      if (staticMode && engineActive) drawOnce();
+    }
+
+    setShelfCitedIds(ids) {
+      memoryField.setShelfCitedIds(ids);
+      if (staticMode && engineActive) drawOnce();
+    }
+
     focusBand(index) {
       const b = BANDS[index];
       if (!b) return;
@@ -1067,6 +942,8 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
 
     highlightSessions(ids, accentHex) {
       sessionHighlight.set(ids, accentHex);
+      memoryField.setShelfCitedIds(ids);
+      memoryField.setHighlights(ids, accentHex);
       applyAgentFilter();
       if (staticMode && engineActive) drawOnce();
     }
@@ -1074,6 +951,8 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     clearHighlights() {
       if (!sessionHighlight.ids.size) return;
       sessionHighlight.clear();
+      memoryField.setShelfCitedIds([]);
+      memoryField.setHighlights([]);
       applyAgentFilter();
       if (staticMode && engineActive) drawOnce();
     }
@@ -1091,6 +970,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       setActive(false);
       removeEventListener('resize', handleResize);
       clearLiveOrbs();
+      memoryField.dispose();
       liveOrbGeo.dispose();
       liveHaloGeo.dispose();
       controls.dispose();

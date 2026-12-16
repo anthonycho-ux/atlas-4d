@@ -273,6 +273,7 @@ class StudioShell {
     this.pendingView = null;
     this.shelvesLoaded = false;
     this.strataDepth = null;
+    this.colorMode = 'value';
     this.gpsContext = { layout: 'semantic', skin: 'disabled' };
     this.perspective = 'survey';
     this.insideBand = 0;      // user-picked stratum for Step inside (default: this week)
@@ -517,6 +518,9 @@ class StudioShell {
     this.bootPromises[view] = this.bootPromises[view].then((engine) => {
       this.engines[view] = engine;
       engine.setAgents([...this.enabledAgents]);
+      if (typeof engine.setColorMode === 'function') {
+        engine.setColorMode(this.colorMode);
+      }
       if (view === 'strata' && this.liveSessions.length && typeof engine.setLiveSessions === 'function') {
         engine.setLiveSessions(this.liveSessions);
       }
@@ -756,15 +760,6 @@ class StudioShell {
       if (node.summary && node.summary !== node.title) {
         rootEl.appendChild(el('p', 'sd-summary', node.summary));
       }
-      const dl = el('dl', 'sd-meta');
-      const add = (k, v) => { dl.appendChild(el('dt', null, k)); dl.appendChild(el('dd', null, v ?? '—')); };
-      add('agent', node.agent);
-      add('project', node.project);
-      add('start', this.fmt(node.start));
-      add('end', this.fmt(node.end));
-      add('size', node.size);
-      add('source', node.source);
-      rootEl.appendChild(dl);
 
       const cKey = this.clusterKeyFor(node);
       const cluster = cKey ? this.lookupCluster(cKey) : null;
@@ -796,10 +791,29 @@ class StudioShell {
         rootEl.appendChild(section);
       }
 
+      const techDetails = el('details', 'sd-tech-details');
+      const agentLabel = node.agent || '—';
+      const projectLabel = node.project || '—';
+      const sizeLabel = node.size ?? '—';
+      techDetails.appendChild(
+        el('summary', 'sd-tech-summary', `Technical details · ${agentLabel} · ${projectLabel} · ${sizeLabel} turns`)
+      );
+      const techBody = el('div', 'sd-tech-body');
+      const dl = el('dl', 'sd-meta');
+      const add = (k, v) => { dl.appendChild(el('dt', null, k)); dl.appendChild(el('dd', null, v ?? '—')); };
+      add('agent', node.agent);
+      add('project', node.project);
+      add('start', this.fmt(node.start));
+      add('end', this.fmt(node.end));
+      add('size', node.size);
+      add('source', node.source);
+      techBody.appendChild(dl);
       if (node.resume_cmd) {
-        const pre = el('div', 'sd-resume', node.resume_cmd);
-        rootEl.appendChild(pre);
+        techBody.appendChild(el('div', 'sd-resume', node.resume_cmd));
       }
+      techDetails.appendChild(techBody);
+      rootEl.appendChild(techDetails);
+
       this.renderActions(node.resume_cmd || '');
       return;
     }
@@ -809,6 +823,22 @@ class StudioShell {
     if (!cluster) {
       rootEl.append(el('div', 'sd-title', sel.label), el('div', 'search-empty', 'cluster not found in graph'));
       return;
+    }
+    const memberIds = new Set(cluster.members || cluster.tether_members || []);
+    const numId = Number(String(cluster.id).replace(/^idea:/, ''));
+    const members = [];
+    for (const node of this.graph.nodes || []) {
+      if (memberIds.has(node.id) || memberIds.has(String(node.id))
+        || (Number.isFinite(numId) && node.cluster_id === numId)) {
+        members.push(node);
+      }
+    }
+    members.sort((a, b) => (b.end || 0) - (a.end || 0));
+    const lifecycle = this.computeClusterLifecycle(cluster, members);
+    badges.appendChild(el('span', `sd-badge lifecycle lifecycle-${lifecycle.toLowerCase()}`, lifecycle));
+    if (cluster.role) {
+      const roleSlug = String(cluster.role).toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      badges.appendChild(el('span', `sd-badge role role-${roleSlug}`, cluster.role));
     }
     rootEl.appendChild(badges);
     rootEl.appendChild(el('h2', 'sd-title', `◆ ${cluster.label || sel.label}`));
@@ -825,16 +855,6 @@ class StudioShell {
     add('sessions', cluster.count);
     rootEl.appendChild(dl);
 
-    const memberIds = new Set(cluster.members || cluster.tether_members || []);
-    const numId = Number(String(cluster.id).replace(/^idea:/, ''));
-    const members = [];
-    for (const node of this.graph.nodes || []) {
-      if (memberIds.has(node.id) || memberIds.has(String(node.id))
-        || (Number.isFinite(numId) && node.cluster_id === numId)) {
-        members.push(node);
-      }
-    }
-    members.sort((a, b) => (b.end || 0) - (a.end || 0));
     if (members.length) {
       const section = el('div', 'sd-section');
       section.appendChild(el('h3', 'sd-section-title', 'Supporting sessions'));
@@ -931,6 +951,19 @@ class StudioShell {
     pane.replaceChildren();
 
     if (this.activeView === 'strata' && this.engines.strata) {
+      pane.appendChild(el('div', 'pane-label', 'Color by'));
+      const colorSeg = el('div', 'color-seg');
+      for (const [mode, label] of [['value', 'Value'], ['agent', 'Agent']]) {
+        const btn = el('button', 'color-seg-btn', label);
+        btn.type = 'button';
+        const active = this.colorMode === mode;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        btn.addEventListener('click', () => this.setColorMode(mode));
+        colorSeg.appendChild(btn);
+      }
+      pane.appendChild(colorSeg);
+
       pane.appendChild(el('div', 'pane-label', 'Time strata'));
       (this.engines.strata.bands || []).forEach((band, i) => {
         const row = el('button', 'band-row');
@@ -991,6 +1024,36 @@ class StudioShell {
       chips.appendChild(chip);
     }
     pane.appendChild(chips);
+  }
+
+  setColorMode(mode) {
+    if (mode !== 'value' && mode !== 'agent') return;
+    this.colorMode = mode;
+    if (this.engines.strata && typeof this.engines.strata.setColorMode === 'function') {
+      this.engines.strata.setColorMode(mode);
+    }
+    this.renderRailLayers();
+  }
+
+  computeClusterLifecycle(cluster, members) {
+    const now = (this.graph && this.graph.generated_at) || Date.now() / 1000;
+    let minStart = Number(cluster.start || now);
+    let maxEnd = Number(cluster.end || minStart);
+    if (members && members.length) {
+      minStart = Infinity;
+      maxEnd = -Infinity;
+      for (const m of members) {
+        const s = Number(m.start || m.end || now);
+        const e = Number(m.end || m.start || now);
+        if (s < minStart) minStart = s;
+        if (e > maxEnd) maxEnd = e;
+      }
+    }
+    const activeDays = Math.max(0, (now - maxEnd) / 86400);
+    const spanDays = Math.max(0, (maxEnd - minStart) / 86400);
+    if (activeDays <= 7) return spanDays < 21 ? 'Emerging' : 'Peaking';
+    if (activeDays <= 30) return 'Cooling';
+    return 'Dormant';
   }
 
   toggleAgent(agent) {

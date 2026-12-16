@@ -3,6 +3,7 @@
 // shelf save + shelf read-back. All rendering is DOM-constructed (no innerHTML).
 
 const AGENT_HEX = { hermes: '#39d98a', devin: '#67a8ff', claude: '#c783ff', aside: '#ff9e5e' };
+const MODE_LABELS = { breakthrough: 'Breakthrough', story: 'Story', critique: 'Critical' };
 
 // Lens accent: deterministic per persona slug, from a curated bright palette.
 const LENS_ACCENTS = ['#ffc85c', '#5fd7c4', '#c9a6ff', '#ff9e6e', '#7ec8ff'];
@@ -287,6 +288,19 @@ export class WisdomDrawer {
     this.curateButton = root.querySelector('#wisdom-curate');
     this.reframeButton = root.querySelector('#wisdom-reframe');
     this.saveButton = root.querySelector('#wisdom-save');
+    if (!root.querySelector('[data-mode="critique"]')) {
+      const modeToggle = root.querySelector('.mode-toggle')
+        || (root.querySelector('[data-mode]') && root.querySelector('[data-mode]').parentElement);
+      if (modeToggle) {
+        const critBtn = document.createElement('button');
+        critBtn.id = 'wisdom-mode-critique';
+        critBtn.type = 'button';
+        critBtn.dataset.mode = 'critique';
+        critBtn.setAttribute('aria-pressed', 'false');
+        critBtn.textContent = 'Critical';
+        modeToggle.appendChild(critBtn);
+      }
+    }
     this.modeButtons = [...root.querySelectorAll('[data-mode]')];
     this.mainEl = root.querySelector('#wisdom-main');
     this.shelfViewEl = root.querySelector('#wisdom-shelf-view');
@@ -498,7 +512,7 @@ export class WisdomDrawer {
   }
 
   setMode(mode) {
-    if (mode !== 'breakthrough' && mode !== 'story') return;
+    if (!Object.prototype.hasOwnProperty.call(MODE_LABELS, mode)) return;
     this.mode = mode;
     for (const button of this.modeButtons) {
       const active = button.dataset.mode === mode;
@@ -827,7 +841,7 @@ export class WisdomDrawer {
       renderMarkdown(this.outputEl, this.output, this.markdownContext());
       this.syncHighlight();
       this.saveStatusEl.textContent = '';
-      this.setStatus(`${mode === 'story' ? 'Story' : 'Breakthrough'} output ready. Citations are inline.`);
+      this.setStatus(`${MODE_LABELS[mode] || 'Breakthrough'} output ready. Citations are inline.`);
     } catch (error) {
       if (token !== this.selectionToken) return;
       this.output = '';
