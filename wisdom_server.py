@@ -39,6 +39,17 @@ WEB_ROOT = ROOT / "web"
 MAX_API_BODY_BYTES = 2 * 1024 * 1024
 AWAY_GAP_THRESHOLD_HOURS = 6.0
 AWAY_MAX_THREADS = 5
+THOUGHT_RHYMES_DEFAULT_LIMIT = 3
+THOUGHT_RHYMES_MAX_LIMIT = 10
+THOUGHT_RHYMES_MIN_GAP_DAYS = 7.0
+RHYME_TOKEN_RE = re.compile(r"[0-9a-zA-Z\uac00-\ud7a3]{2,32}")
+RHYME_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "about",
+    "session", "untitled", "unknown", "hermes", "devin", "claude", "aside",
+    "work", "task", "test", "fix", "check", "update", "using", "when",
+    "what", "how", "why", "where", "your", "have", "will", "just", "make",
+    "need", "some", "more", "than", "then", "also", "been", "were", "are",
+})
 DEFAULT_FAVORITE_PROBLEMS_PATH = Path.home() / ".config" / "atlas-4d" / "favorite-problems.json"
 MIN_RECOMMENDED_FAVORITE_PROBLEMS = 5
 MAX_FAVORITE_PROBLEMS = 12
@@ -87,6 +98,37 @@ def _compute_lifecycle(min_start: float, max_end: float, ref_now: float) -> str:
     return "Dormant"
 
 
+def _tokenize_rhyme_node(node: dict[str, object]) -> frozenset[str]:
+    tags = node.get("tags")
+    tag_text = " ".join(str(t) for t in tags) if isinstance(tags, list) else str(tags or "")
+    raw = " ".join(
+        str(part or "")
+        for part in (node.get("title"), node.get("summary"), node.get("project"), tag_text)
+    ).lower()
+    return frozenset(
+        tok for tok in RHYME_TOKEN_RE.findall(raw)
+        if tok not in RHYME_STOPWORDS and not tok.isdigit()
+    )
+
+
+def _format_time_gap_label(anchor_ts: float, cand_ts: float) -> str:
+    if anchor_ts <= 0.0 or cand_ts <= 0.0:
+        return "cross-session"
+    diff_sec = anchor_ts - cand_ts
+    direction = "earlier" if diff_sec >= 0 else "later"
+    abs_sec = abs(diff_sec)
+    abs_days = abs_sec / 86400.0
+    if abs_days >= 60.0:
+        return f"{round(abs_days / 30.0)}mo {direction}"
+    if abs_days >= 14.0:
+        return f"{round(abs_days / 7.0)}w {direction}"
+    if abs_days >= 1.0:
+        return f"{round(abs_days)}d {direction}"
+    if abs_sec >= 3600.0:
+        return f"{round(abs_sec / 3600.0)}h {direction}"
+    return "same day"
+
+
 class LocalGraphIndex:
     """Read-only query facade over web/local-graph.json."""
 
@@ -96,6 +138,8 @@ class LocalGraphIndex:
         self._graph: dict[str, object] | None = None
         self._nodes_by_id: dict[str, dict[str, object]] | None = None
         self._clusters_by_id: dict[str, dict[str, object]] | None = None
+        self._neighbors_by_id: dict[str, list[dict[str, object]]] | None = None
+        self._tokens_by_id: dict[str, frozenset[str]] | None = None
 
     def _load(self) -> dict[str, object]:
         with self._lock:
@@ -106,8 +150,51 @@ class LocalGraphIndex:
             except (OSError, json.JSONDecodeError):
                 graph = {"nodes": [], "clusters": []}
             self._graph = graph
-            self._nodes_by_id = {str(n.get("id")): n for n in graph.get("nodes", []) if isinstance(n, dict) and n.get("id")}
-            self._clusters_by_id = {str(c.get("id")): c for c in graph.get("clusters", []) if isinstance(c, dict) and c.get("id")}
+            nodes_by_id: dict[str, dict[str, object]] = {}
+            tokens_by_id: dict[str, frozenset[str]] = {}
+            neighbors_by_id: dict[str, list[dict[str, object]]] = {}
+            for node in graph.get("nodes", []):
+                if not isinstance(node, dict) or not node.get("id"):
+                    continue
+                sid = str(node.get("id"))
+                nodes_by_id[sid] = node
+                tokens_by_id[sid] = _tokenize_rhyme_node(node)
+                raw_neighbors = node.get("neighbors")
+                if isinstance(raw_neighbors, list):
+                    bucket = neighbors_by_id.setdefault(sid, [])
+                    for item in raw_neighbors:
+                        if isinstance(item, dict) and item.get("id"):
+                            bucket.append({
+                                "id": str(item.get("id")),
+                                "kind": str(item.get("kind") or "semantic"),
+                                "weight": float(item.get("weight") or 0.5),
+                            })
+                        elif isinstance(item, str) and item:
+                            bucket.append({"id": item, "kind": "semantic", "weight": 0.5})
+            for edge in graph.get("edges", []):
+                if not isinstance(edge, dict):
+                    continue
+                a = str(edge.get("a") or "")
+                b = str(edge.get("b") or "")
+                if not a or not b or a == b:
+                    continue
+                kind = str(edge.get("kind") or "semantic")
+                try:
+                    weight = float(edge.get("weight") if edge.get("weight") is not None else 0.5)
+                except (TypeError, ValueError):
+                    weight = 0.5
+                if not math.isfinite(weight):
+                    weight = 0.5
+                neighbors_by_id.setdefault(a, []).append({"id": b, "kind": kind, "weight": weight})
+                neighbors_by_id.setdefault(b, []).append({"id": a, "kind": kind, "weight": weight})
+            self._nodes_by_id = nodes_by_id
+            self._tokens_by_id = tokens_by_id
+            self._neighbors_by_id = neighbors_by_id
+            self._clusters_by_id = {
+                str(c.get("id")): c
+                for c in graph.get("clusters", [])
+                if isinstance(c, dict) and c.get("id")
+            }
             return graph
 
     def reload(self) -> tuple[float | None, int]:
@@ -116,6 +203,8 @@ class LocalGraphIndex:
             self._graph = None
             self._nodes_by_id = None
             self._clusters_by_id = None
+            self._neighbors_by_id = None
+            self._tokens_by_id = None
             graph = self._load()
             raw_gen = graph.get("generated_at")
             try:
@@ -394,6 +483,190 @@ class LocalGraphIndex:
             "reference_time": round(ref_now, 3),
             "threads": threads,
         }
+
+    def thought_rhymes(
+        self,
+        session_id: str,
+        limit: int = THOUGHT_RHYMES_DEFAULT_LIMIT,
+        *,
+        extra_sessions: Iterable[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
+        """Return top cross-month (>7d gap) or cross-agent semantic matches."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id must be a non-empty string")
+        try:
+            limit_val = int(limit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit must be an integer") from exc
+        if limit_val < 1 or limit_val > THOUGHT_RHYMES_MAX_LIMIT:
+            raise ValueError(f"limit must be between 1 and {THOUGHT_RHYMES_MAX_LIMIT}")
+
+        with self._lock:
+            self._load()
+            assert self._nodes_by_id is not None
+            assert self._neighbors_by_id is not None
+            assert self._tokens_by_id is not None
+
+            extra_map: dict[str, dict[str, object]] = {}
+            for item in extra_sessions or ():
+                if isinstance(item, dict) and item.get("id"):
+                    eid = str(item.get("id"))
+                    if eid not in self._nodes_by_id:
+                        extra_map[eid] = item
+
+            anchor = self._nodes_by_id.get(sid) or extra_map.get(sid)
+            if anchor is None:
+                raise ValueError(f"unknown session_id: {sid}")
+
+            anchor_agent = str(anchor.get("agent") or "").strip().lower()
+            anchor_ts = _finite_timestamp(anchor.get("end")) or _finite_timestamp(anchor.get("start")) or 0.0
+            anchor_cluster_raw = anchor.get("cluster_id")
+            anchor_cluster_key = str(anchor_cluster_raw).removeprefix("idea:") if anchor_cluster_raw is not None else None
+            anchor_cluster_obj = self._cluster_for_node(anchor)
+            anchor_project = str(anchor.get("project") or "").strip().lower()
+            anchor_tokens = self._tokens_by_id.get(sid) or _tokenize_rhyme_node(anchor)
+
+            direct_edges: dict[str, list[tuple[str, float]]] = {}
+            anchor_neighbor_ids: set[str] = set()
+            for edge in self._neighbors_by_id.get(sid, []):
+                nid = str(edge.get("id") or "")
+                if not nid or nid == sid:
+                    continue
+                anchor_neighbor_ids.add(nid)
+                direct_edges.setdefault(nid, []).append((
+                    str(edge.get("kind") or "semantic"),
+                    float(edge.get("weight") or 0.5),
+                ))
+
+            bridge_weights: dict[str, float] = {}
+            if anchor_cluster_obj:
+                for bridge in anchor_cluster_obj.get("bridges") or ():
+                    if not isinstance(bridge, dict):
+                        continue
+                    target_raw = str(bridge.get("target") or "").removeprefix("idea:")
+                    if target_raw:
+                        try:
+                            bw = float(bridge.get("weight") or 0.25)
+                        except (TypeError, ValueError):
+                            bw = 0.25
+                        bridge_weights[target_raw] = max(bridge_weights.get(target_raw, 0.0), bw)
+
+            all_candidates = list(self._nodes_by_id.values()) + list(extra_map.values())
+            scored: list[tuple[float, float, str, dict[str, object]]] = []
+            for cand in all_candidates:
+                cid = str(cand.get("id") or "")
+                if not cid or cid == sid:
+                    continue
+                cand_cluster = self._cluster_for_node(cand)
+                if self._is_routine_node(cand, cand_cluster):
+                    continue
+
+                cand_agent = str(cand.get("agent") or "").strip().lower()
+                diff_agent = bool(anchor_agent and cand_agent and cand_agent != anchor_agent)
+                cand_ts = _finite_timestamp(cand.get("end")) or _finite_timestamp(cand.get("start")) or 0.0
+                gap_days = abs(anchor_ts - cand_ts) / 86400.0 if (anchor_ts > 0.0 and cand_ts > 0.0) else 0.0
+                far_in_time = gap_days > THOUGHT_RHYMES_MIN_GAP_DAYS
+                if not (diff_agent or far_in_time):
+                    continue
+
+                edge_score = 0.0
+                reasons: list[str] = []
+                edges_for_cand = direct_edges.get(cid)
+                if edges_for_cand:
+                    best_kind = ""
+                    for kind, weight in edges_for_cand:
+                        if kind == "semantic":
+                            edge_score += 5.0 * max(0.25, min(1.5, weight))
+                            best_kind = "semantic edge"
+                        elif kind == "parent":
+                            edge_score += 4.5
+                            best_kind = best_kind or "thought trail"
+                        else:
+                            edge_score += 2.2 * max(0.3, min(1.2, weight))
+                            best_kind = best_kind or kind.replace("_", " ")
+                    if best_kind:
+                        reasons.append(best_kind)
+
+                cand_neighbor_ids = {
+                    str(e.get("id")) for e in self._neighbors_by_id.get(cid, []) if e.get("id")
+                }
+                shared_neighbors = (anchor_neighbor_ids & cand_neighbor_ids) - {sid, cid}
+                if shared_neighbors:
+                    edge_score += min(2.4, 0.8 * len(shared_neighbors))
+                    if not edges_for_cand:
+                        reasons.append(f"{len(shared_neighbors)} shared link{'s' if len(shared_neighbors) != 1 else ''}")
+
+                cand_tokens = self._tokens_by_id.get(cid) or _tokenize_rhyme_node(cand)
+                shared_tokens = sorted(anchor_tokens & cand_tokens)
+                token_score = 0.0
+                if shared_tokens:
+                    union_len = max(1, len(anchor_tokens | cand_tokens))
+                    jaccard = len(shared_tokens) / union_len
+                    token_score = min(5.5, len(shared_tokens) * 1.2 + jaccard * 4.5)
+                    reasons.append(
+                        f"{len(shared_tokens)} shared term{'s' if len(shared_tokens) != 1 else ''}"
+                    )
+
+                cand_cluster_raw = cand.get("cluster_id")
+                cand_cluster_key = str(cand_cluster_raw).removeprefix("idea:") if cand_cluster_raw is not None else None
+                cluster_score = 0.0
+                if anchor_cluster_key and cand_cluster_key and anchor_cluster_key == cand_cluster_key:
+                    cluster_score += 2.4
+                    reasons.append("same idea cluster")
+                elif cand_cluster_key and cand_cluster_key in bridge_weights:
+                    cluster_score += 1.5 * bridge_weights[cand_cluster_key]
+                    reasons.append("bridged cluster")
+
+                cand_project = str(cand.get("project") or "").strip().lower()
+                project_score = 0.0
+                if anchor_project and anchor_project != "unknown" and cand_project == anchor_project:
+                    project_score += 1.8
+                    if not edges_for_cand:
+                        reasons.append("same project")
+
+                semantic_score = edge_score + token_score + cluster_score + project_score
+                if semantic_score <= 0.0:
+                    continue
+
+                total_score = (
+                    semantic_score
+                    + (0.85 if diff_agent else 0.0)
+                    + (min(1.4, gap_days / 30.0) if far_in_time else 0.0)
+                )
+                if diff_agent:
+                    reasons.append("cross-agent")
+                if far_in_time:
+                    reasons.append(f"{round(gap_days)}d apart")
+
+                scored.append((
+                    total_score,
+                    gap_days,
+                    cid,
+                    {
+                        "id": cid,
+                        "title": str(cand.get("title") or cid),
+                        "agent": str(cand.get("agent") or "hermes"),
+                        "project": str(cand.get("project") or ""),
+                        "start": cand.get("start"),
+                        "end": cand.get("end"),
+                        "cluster_id": cand.get("cluster_id"),
+                        "cluster_label": str((cand_cluster or {}).get("label") or ""),
+                        "score": round(total_score, 3),
+                        "cross_agent": diff_agent,
+                        "gap_days": round(gap_days, 2),
+                        "time_gap_label": _format_time_gap_label(anchor_ts, cand_ts),
+                        "reasons": reasons[:4],
+                        "shared_terms": shared_tokens[:5],
+                    },
+                ))
+
+            scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+            return {
+                "session_id": sid,
+                "limit": limit_val,
+                "rhymes": [item[3] for item in scored[:limit_val]],
+            }
 
 
 class FavoriteProblemsStore:
@@ -785,6 +1058,23 @@ class WisdomService:
     def away_brief(self, limit: int = AWAY_MAX_THREADS) -> dict[str, object]:
         return self.graph.away_brief(now=float(self.clock()), limit=limit)
 
+    def thought_rhymes(
+        self,
+        session_id: str,
+        limit: int = THOUGHT_RHYMES_DEFAULT_LIMIT,
+    ) -> dict[str, object]:
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id must be a non-empty string")
+        extra_sessions: list[dict[str, object]] = []
+        if sid not in self.graph.nodes:
+            live_sessions = self.live_delta(since=0.0).get("sessions") or []
+            extra_sessions = [
+                item for item in live_sessions
+                if isinstance(item, dict) and item.get("id")
+            ]
+        return self.graph.thought_rhymes(sid, limit=limit, extra_sessions=extra_sessions)
+
     def list_favorite_problems(self) -> dict[str, object]:
         return self.favorite_problems.list_questions()
 
@@ -952,10 +1242,29 @@ class WisdomRequestHandler(SimpleHTTPRequestHandler):
             params = urllib.parse.parse_qs(parsed.query)
             self._json(200, self.service.search((params.get("q") or [""])[0]))
             return
-        if parsed.path in {"/api/away-brief", "/api/favorite-problems", "/api/live-delta", "/api/live-stream", "/api/refresh-status", "/api/shelves", "/api/syntheses"} or parsed.path.startswith("/api/shelves/"):
+        if parsed.path in {"/api/away-brief", "/api/favorite-problems", "/api/live-delta", "/api/live-stream", "/api/refresh-status", "/api/shelves", "/api/syntheses", "/api/thought-rhymes"} or parsed.path.startswith("/api/shelves/"):
             if not self._browser_boundary_ok():
                 self._error(403, "forbidden host or origin")
                 return
+        if parsed.path == "/api/thought-rhymes":
+            params = urllib.parse.parse_qs(parsed.query)
+            session_id = (params.get("session_id") or [""])[0].strip()
+            raw_limit = (params.get("limit") or [None])[0]
+            limit = THOUGHT_RHYMES_DEFAULT_LIMIT
+            if raw_limit is not None and raw_limit.strip():
+                try:
+                    limit = int(raw_limit)
+                except ValueError:
+                    self._error(400, "limit must be an integer")
+                    return
+                if limit < 1 or limit > THOUGHT_RHYMES_MAX_LIMIT:
+                    self._error(400, f"limit must be between 1 and {THOUGHT_RHYMES_MAX_LIMIT}")
+                    return
+            try:
+                self._json(200, self.service.thought_rhymes(session_id, limit=limit))
+            except ValueError as exc:
+                self._error(400, str(exc))
+            return
         if parsed.path == "/api/favorite-problems":
             try:
                 self._json(200, self.service.list_favorite_problems())

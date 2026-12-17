@@ -13,6 +13,76 @@ import { QuestionMatcher } from './question-gravity.js';
 
 const AGENT_HEX = { hermes: '#39d98a', devin: '#67a8ff', claude: '#c783ff', aside: '#ff9e5e' };
 const ALL_AGENTS = ['hermes', 'devin', 'claude', 'aside'];
+const HOVER_REVEAL_DELAY_MS = 120;
+const RHYME_MIN_GAP_DAYS = 7;
+const RHYME_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'about',
+  'session', 'untitled', 'unknown', 'hermes', 'devin', 'claude', 'aside',
+  'work', 'task', 'test', 'fix', 'check', 'update', 'using', 'when',
+  'what', 'how', 'why', 'where', 'your', 'have', 'will', 'just', 'make',
+  'need', 'some', 'more', 'than', 'then', 'also', 'been', 'were', 'are'
+]);
+
+function truncateCardText(text, maxLen = 110) {
+  const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function isSafePreviewUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return null;
+}
+
+function formatRelativeAge(node, graphGeneratedAt) {
+  if (node && node.live) return '● live';
+  const rawTs = Number((node && (node.end || node.start)) || 0);
+  if (!Number.isFinite(rawTs) || rawTs <= 0) return 'session';
+  const tsSec = rawTs > 1e12 ? rawTs / 1000 : rawTs;
+  const nowSec = Math.max(Date.now() / 1000, Number(graphGeneratedAt || 0));
+  const diffSec = Math.max(0, nowSec - tsSec);
+  const hours = diffSec / 3600;
+  if (hours < 1) return 'just now';
+  if (hours < 24) return `${Math.round(hours)}h ago`;
+  const days = diffSec / 86400;
+  if (days < 14) return `${Math.round(days)}d ago`;
+  if (days < 60) return `${Math.round(days / 7)}w ago`;
+  return `${Math.round(days / 30)}mo ago`;
+}
+
+function formatRhymeGapLabel(anchorTs, candTs) {
+  if (!Number.isFinite(anchorTs) || anchorTs <= 0 || !Number.isFinite(candTs) || candTs <= 0) {
+    return 'cross-session';
+  }
+  const diffSec = anchorTs - candTs;
+  const dir = diffSec >= 0 ? 'earlier' : 'later';
+  const absSec = Math.abs(diffSec);
+  const absDays = absSec / 86400;
+  if (absDays >= 60) return `${Math.round(absDays / 30)}mo ${dir}`;
+  if (absDays >= 14) return `${Math.round(absDays / 7)}w ${dir}`;
+  if (absDays >= 1) return `${Math.round(absDays)}d ${dir}`;
+  if (absSec >= 3600) return `${Math.round(absSec / 3600)}h ${dir}`;
+  return 'same day';
+}
+
+function tokenizeRhymeNode(node) {
+  if (!node) return new Set();
+  const tags = Array.isArray(node.tags) ? node.tags.join(' ') : String(node.tags || '');
+  const raw = [node.title, node.summary, node.project, tags].map((x) => String(x || '')).join(' ').toLowerCase();
+  const matches = raw.match(/[0-9a-z\uac00-\ud7a3]{2,32}/g) || [];
+  const tokens = new Set();
+  for (const tok of matches) {
+    if (!RHYME_STOPWORDS.has(tok) && !/^\d+$/.test(tok)) {
+      tokens.add(tok);
+    }
+  }
+  return tokens;
+}
 
 // Synchronous local index over the shared graph (was Strata's LocalGraphSearch;
 // still the fallback when /api/search is unavailable).
@@ -263,6 +333,15 @@ class StudioShell {
     this.detailsEl = $('dock-details');
     this.wisdomPaneEl = $('dock-wisdom');
     this.perspectiveBtn = $('cmd-perspective');
+    this.holdupEl = $('marble-holdup');
+
+    this.hoverPendingId = null;
+    this.hoverVisibleId = null;
+    this.hoverTimer = null;
+    this.hoverScreen = { x: 0, y: 0 };
+    this.hoverNode = null;
+    this.thoughtRhymesCache = new Map();
+    this.thoughtRhymesToken = 0;
 
     this.graph = null;
     this.snapshotNodes = [];
@@ -471,6 +550,9 @@ class StudioShell {
     this.liveSessions = [];
 
     this.loadGraphData(newGraph);
+    this.clearHoldUp();
+    this.thoughtRhymesCache.clear();
+    this.thoughtRhymesToken += 1;
     await this.switchView(targetView, { replace: false });
     await Promise.all([this.loadAwayBrief({ preserveToggle: true }), this.loadSyntheses()]);
     this.syncCollisionEngine();
@@ -558,7 +640,8 @@ class StudioShell {
         active: false,
         onSelect: (sel) => this.onEngineSelect(sel),
         onDepth: (d) => this.onDepth(d),
-        onCollisionToggle: (node) => this.toggleCollisionNode(node)
+        onCollisionToggle: (node) => this.toggleCollisionNode(node),
+        onHover: (info) => this.handleStrataHover(info)
       })
       : bootGps({
         graph: this.graph,
@@ -596,6 +679,7 @@ class StudioShell {
   async switchView(view, { replace = true } = {}) {
     if (view !== 'strata' && view !== 'gps') return;
     if (!this.graph || (view === this.activeView && this.pendingView === null)) return;
+    this.clearHoldUp();
     const token = ++this.transitionToken;
     this.pendingView = view;
     // Pause the outgoing engine immediately so at most one loop renders.
@@ -733,6 +817,7 @@ class StudioShell {
   }
 
   onEngineSelect(sel) {
+    this.clearHoldUp();
     this.setSelection(sel);
     this.openDock('details');
   }
@@ -1222,6 +1307,8 @@ class StudioShell {
         section.appendChild(pill);
         rootEl.appendChild(section);
       }
+
+      this.renderThoughtRhymesSection(rootEl, node);
 
       const related = (this.neighbors.get(sel.id) || [])
         .map((rel) => ({ ...rel, node: this.nodesById.get(rel.id) }))
@@ -1912,6 +1999,401 @@ class StudioShell {
       });
       pane.appendChild(row);
     }
+  }
+
+  // ---- Single-Marble Hold-Up Reveal ---------------------------------------
+  handleStrataHover(info) {
+    if (!info || info.id === undefined || info.id === null || this.activeView !== 'strata') {
+      this.clearHoldUp();
+      return;
+    }
+    const sid = String(info.id);
+    this.hoverScreen = { x: Number(info.x || 0), y: Number(info.y || 0) };
+    this.hoverNode = info.node || this.nodesById.get(sid) || null;
+    if (sid === this.hoverVisibleId) {
+      this.positionHoldUp(this.hoverScreen.x, this.hoverScreen.y);
+      return;
+    }
+    if (sid === this.hoverPendingId) return;
+    if (this.hoverTimer) {
+      clearTimeout(this.hoverTimer);
+      this.hoverTimer = null;
+    }
+    if (this.holdupEl) {
+      this.holdupEl.hidden = true;
+      this.holdupEl.setAttribute('aria-hidden', 'true');
+    }
+    this.hoverVisibleId = null;
+    this.hoverPendingId = sid;
+    this.hoverTimer = setTimeout(() => {
+      this.hoverTimer = null;
+      this.showHoldUp(sid);
+    }, HOVER_REVEAL_DELAY_MS);
+  }
+
+  clearHoldUp() {
+    if (this.hoverTimer) {
+      clearTimeout(this.hoverTimer);
+      this.hoverTimer = null;
+    }
+    this.hoverPendingId = null;
+    this.hoverVisibleId = null;
+    this.hoverNode = null;
+    if (this.holdupEl) {
+      this.holdupEl.hidden = true;
+      this.holdupEl.setAttribute('aria-hidden', 'true');
+      this.holdupEl.replaceChildren();
+    }
+  }
+
+  positionHoldUp(x, y) {
+    if (!this.holdupEl || this.holdupEl.hidden) return;
+    const margin = 12;
+    const rect = this.holdupEl.getBoundingClientRect();
+    const width = rect.width || 256;
+    const height = rect.height || 104;
+    let left = x + 18;
+    let top = y - height - 16;
+    if (left + width > window.innerWidth - margin) {
+      left = x - width - 18;
+    }
+    if (top < margin) {
+      top = y + 18;
+    }
+    left = Math.max(margin, Math.min(window.innerWidth - width - margin, left));
+    top = Math.max(margin, Math.min(window.innerHeight - height - margin, top));
+    this.holdupEl.style.left = `${Math.round(left)}px`;
+    this.holdupEl.style.top = `${Math.round(top)}px`;
+  }
+
+  showHoldUp(sessionId) {
+    if (!this.holdupEl || this.hoverPendingId !== sessionId || this.activeView !== 'strata') return;
+    const node = this.nodesById.get(sessionId) || this.hoverNode;
+    if (!node) {
+      this.clearHoldUp();
+      return;
+    }
+
+    // Read ONLY client cache + local node metadata; never fire POST /api/refresh-session on hover.
+    const cached = (this.refresher && this.refresher.cache instanceof Map)
+      ? (this.refresher.cache.get(sessionId) || null)
+      : null;
+    const cKey = this.clusterKeyFor(node);
+    const cluster = cKey ? this.lookupCluster(cKey) : null;
+    const agent = String(node.agent || 'hermes');
+    const hex = AGENT_HEX[agent] || '#f5b85c';
+    const relTime = formatRelativeAge(node, this.graph && this.graph.generated_at);
+
+    const head = el('div', 'holdup-head');
+    const agentWrap = el('span', 'holdup-agent-wrap');
+    const dot = el('i', 'holdup-dot');
+    dot.style.color = hex;
+    dot.style.background = hex;
+    agentWrap.append(dot, el('span', 'holdup-agent', agent));
+    head.append(agentWrap, el('span', `holdup-time${node.live ? ' is-live' : ''}`, relTime));
+
+    const body = el('div', 'holdup-body');
+    const textCol = el('div', 'holdup-text');
+    textCol.appendChild(el('div', 'holdup-title', node.title || sessionId));
+
+    const cachedHook = cached && String(cached.value_hook || cached.plot || cached.goal || '').trim();
+    const fallbackSummary = node.summary && node.summary !== node.title
+      ? truncateCardText(node.summary, 110)
+      : '';
+    if (cachedHook) {
+      textCol.appendChild(el('div', 'holdup-hook is-cached', truncateCardText(cachedHook, 120)));
+    } else if (fallbackSummary) {
+      textCol.appendChild(el('div', 'holdup-hook', fallbackSummary));
+    }
+
+    const metaBits = [];
+    if (cluster && cluster.role) metaBits.push(String(cluster.role));
+    const lifeCycle = (cached && cached.narrative_state)
+      ? String(cached.narrative_state)
+      : (cluster ? this.computeClusterLifecycle(cluster, [node]) : '');
+    if (lifeCycle) metaBits.push(lifeCycle);
+    if (!cachedHook && !fallbackSummary && node.project && node.project !== 'unknown') {
+      metaBits.push(String(node.project));
+    }
+    if (metaBits.length) {
+      const metaRow = el('div', 'holdup-meta');
+      for (const bit of metaBits.slice(0, 3)) {
+        metaRow.appendChild(el('span', 'holdup-pill', bit));
+      }
+      textCol.appendChild(metaRow);
+    }
+    body.appendChild(textCol);
+
+    const mediaUrls = cached && Array.isArray(cached.media_urls) ? cached.media_urls : [];
+    const firstMediaUrl = mediaUrls.map(isSafePreviewUrl).find(Boolean);
+    if (firstMediaUrl) {
+      const thumbWrap = el('div', 'holdup-thumb-wrap');
+      const img = el('img', 'holdup-thumb');
+      img.src = firstMediaUrl;
+      img.alt = '';
+      img.decoding = 'async';
+      img.addEventListener('error', () => thumbWrap.remove());
+      thumbWrap.appendChild(img);
+      body.appendChild(thumbWrap);
+    }
+
+    this.holdupEl.replaceChildren(head, body);
+    this.holdupEl.hidden = false;
+    this.holdupEl.setAttribute('aria-hidden', 'false');
+    this.hoverVisibleId = sessionId;
+    this.positionHoldUp(this.hoverScreen.x, this.hoverScreen.y);
+  }
+
+  // ---- Cross-Session Thought Rhymes ---------------------------------------
+  computeLocalThoughtRhymes(anchorNode, limit = 3) {
+    if (!anchorNode || !anchorNode.id) return [];
+    const sid = String(anchorNode.id);
+    const anchorAgent = String(anchorNode.agent || '').trim().toLowerCase();
+    const anchorTs = Number(anchorNode.end || anchorNode.start || 0);
+    const anchorCluster = this.clusterKeyFor(anchorNode);
+    const anchorClusterObj = anchorCluster ? this.lookupCluster(anchorCluster) : null;
+    const anchorProject = String(anchorNode.project || '').trim().toLowerCase();
+    const anchorTokens = tokenizeRhymeNode(anchorNode);
+
+    const directEdges = new Map();
+    const anchorNeighborIds = new Set();
+    for (const rel of this.neighbors.get(sid) || []) {
+      const nid = String(rel.id || '');
+      if (!nid || nid === sid) continue;
+      anchorNeighborIds.add(nid);
+      if (!directEdges.has(nid)) directEdges.set(nid, []);
+      directEdges.get(nid).push({ kind: String(rel.kind || 'semantic'), weight: Number(rel.weight || 0.5) });
+    }
+
+    const bridgeWeights = new Map();
+    if (anchorClusterObj && Array.isArray(anchorClusterObj.bridges)) {
+      for (const b of anchorClusterObj.bridges) {
+        if (!b || !b.target) continue;
+        const tKey = String(b.target).replace(/^idea:/, '');
+        const w = Number(b.weight || 0.25);
+        bridgeWeights.set(tKey, Math.max(bridgeWeights.get(tKey) || 0, Number.isFinite(w) ? w : 0.25));
+      }
+    }
+
+    const candidates = [];
+    for (const cand of this.nodesById.values()) {
+      if (!cand || !cand.id) continue;
+      const cid = String(cand.id);
+      if (cid === sid || this.isRoutineOrNoiseNode(cand)) continue;
+      const candAgent = String(cand.agent || '').trim().toLowerCase();
+      const diffAgent = Boolean(anchorAgent && candAgent && candAgent !== anchorAgent);
+      const candTs = Number(cand.end || cand.start || 0);
+      const gapDays = (anchorTs > 0 && candTs > 0) ? Math.abs(anchorTs - candTs) / 86400 : 0;
+      const farInTime = gapDays > RHYME_MIN_GAP_DAYS;
+      if (!diffAgent && !farInTime) continue;
+
+      let edgeScore = 0;
+      const reasons = [];
+      const edgesForCand = directEdges.get(cid);
+      if (edgesForCand && edgesForCand.length) {
+        let bestKind = '';
+        for (const e of edgesForCand) {
+          if (e.kind === 'semantic') {
+            edgeScore += 5.0 * Math.max(0.25, Math.min(1.5, e.weight));
+            bestKind = 'semantic edge';
+          } else if (e.kind === 'parent') {
+            edgeScore += 4.5;
+            if (!bestKind) bestKind = 'thought trail';
+          } else {
+            edgeScore += 2.2 * Math.max(0.3, Math.min(1.2, e.weight));
+            if (!bestKind) bestKind = e.kind.replace(/_/g, ' ');
+          }
+        }
+        if (bestKind) reasons.push(bestKind);
+      }
+
+      let sharedNeighborCount = 0;
+      for (const rel of this.neighbors.get(cid) || []) {
+        const nid = String(rel.id || '');
+        if (nid && nid !== sid && nid !== cid && anchorNeighborIds.has(nid)) {
+          sharedNeighborCount += 1;
+        }
+      }
+      if (sharedNeighborCount > 0) {
+        edgeScore += Math.min(2.4, 0.8 * sharedNeighborCount);
+        if (!edgesForCand) {
+          reasons.push(`${sharedNeighborCount} shared link${sharedNeighborCount === 1 ? '' : 's'}`);
+        }
+      }
+
+      const candTokens = tokenizeRhymeNode(cand);
+      const sharedTokens = [];
+      for (const tok of anchorTokens) {
+        if (candTokens.has(tok)) sharedTokens.push(tok);
+      }
+      let tokenScore = 0;
+      if (sharedTokens.length) {
+        const unionSize = new Set([...anchorTokens, ...candTokens]).size || 1;
+        const jaccard = sharedTokens.length / unionSize;
+        tokenScore = Math.min(5.5, sharedTokens.length * 1.2 + jaccard * 4.5);
+        reasons.push(`${sharedTokens.length} shared term${sharedTokens.length === 1 ? '' : 's'}`);
+      }
+
+      const candCluster = this.clusterKeyFor(cand);
+      let clusterScore = 0;
+      if (anchorCluster && candCluster && anchorCluster === candCluster) {
+        clusterScore += 2.4;
+        reasons.push('same idea cluster');
+      } else if (candCluster && bridgeWeights.has(candCluster)) {
+        clusterScore += 1.5 * bridgeWeights.get(candCluster);
+        reasons.push('bridged cluster');
+      }
+
+      const candProject = String(cand.project || '').trim().toLowerCase();
+      let projectScore = 0;
+      if (anchorProject && anchorProject !== 'unknown' && candProject === anchorProject) {
+        projectScore += 1.8;
+        if (!edgesForCand) reasons.push('same project');
+      }
+
+      const semanticScore = edgeScore + tokenScore + clusterScore + projectScore;
+      if (semanticScore <= 0) continue;
+
+      const totalScore = semanticScore
+        + (diffAgent ? 0.85 : 0)
+        + (farInTime ? Math.min(1.4, gapDays / 30) : 0);
+      if (diffAgent) reasons.push('cross-agent');
+      if (farInTime) reasons.push(`${Math.round(gapDays)}d apart`);
+
+      candidates.push({
+        score: totalScore,
+        gapDays,
+        rhyme: {
+          id: cid,
+          title: String(cand.title || cid),
+          agent: String(cand.agent || 'hermes'),
+          project: String(cand.project || ''),
+          start: cand.start,
+          end: cand.end,
+          cluster_id: cand.cluster_id,
+          score: Math.round(totalScore * 1000) / 1000,
+          cross_agent: diffAgent,
+          gap_days: Math.round(gapDays * 100) / 100,
+          time_gap_label: formatRhymeGapLabel(anchorTs, candTs),
+          reasons: reasons.slice(0, 4),
+          shared_terms: sharedTokens.sort().slice(0, 5)
+        }
+      });
+    }
+
+    candidates.sort((a, b) => b.score - a.score || b.gapDays - a.gapDays || a.rhyme.id.localeCompare(b.rhyme.id));
+    return candidates.slice(0, limit).map((c) => c.rhyme);
+  }
+
+  renderThoughtRhymesList(listEl, rhymes) {
+    listEl.replaceChildren();
+    if (!Array.isArray(rhymes) || !rhymes.length) {
+      listEl.appendChild(el('div', 'search-empty', 'No cross-month or cross-agent rhymes found yet.'));
+      return;
+    }
+
+    for (const rhyme of rhymes.slice(0, 3)) {
+      const rid = String(rhyme.id);
+      const targetNode = this.nodesById.get(rid) || {
+        id: rid,
+        title: rhyme.title || rid,
+        agent: rhyme.agent || 'hermes',
+        start: rhyme.start,
+        end: rhyme.end,
+        cluster_id: rhyme.cluster_id
+      };
+      const agent = String(rhyme.agent || targetNode.agent || 'hermes');
+      const hex = AGENT_HEX[agent] || '#f2f3f7';
+
+      const card = el('div', 'rhyme-card');
+
+      const top = el('div', 'rhyme-card-top');
+      const agentPill = el('span', 'rhyme-agent-pill');
+      const dot = el('i', 'rhyme-agent-dot');
+      dot.style.color = hex;
+      dot.style.background = hex;
+      agentPill.append(dot, document.createTextNode(agent));
+      top.appendChild(agentPill);
+
+      if (rhyme.time_gap_label) {
+        top.appendChild(el('span', 'rhyme-gap-pill', String(rhyme.time_gap_label)));
+      }
+      card.appendChild(top);
+
+      card.appendChild(el('div', 'rhyme-title', rhyme.title || rid));
+
+      const detailBits = [];
+      if (Array.isArray(rhyme.reasons) && rhyme.reasons.length) {
+        detailBits.push(rhyme.reasons.slice(0, 2).join(' · '));
+      }
+      if (Array.isArray(rhyme.shared_terms) && rhyme.shared_terms.length) {
+        detailBits.push(rhyme.shared_terms.slice(0, 3).join(', '));
+      }
+      if (detailBits.length) {
+        card.appendChild(el('div', 'rhyme-reasons', detailBits.join(' — ')));
+      }
+
+      const actions = el('div', 'rhyme-actions');
+      const jumpBtn = el('button', 'rhyme-btn is-jump', 'Jump');
+      jumpBtn.type = 'button';
+      jumpBtn.addEventListener('click', () => {
+        if (agent && !this.enabledAgents.has(agent)) {
+          this.enabledAgents.add(agent);
+          for (const engine of Object.values(this.engines)) {
+            if (engine) engine.setAgents([...this.enabledAgents]);
+          }
+          this.renderRailLayers();
+        }
+        this.setSelection({ kind: 'session', id: rid, label: rhyme.title || rid });
+        this.flyToSession(rid);
+      });
+
+      const isPinned = this.collisionItems.some((item) => String(item.id) === rid);
+      const collideBtn = el('button', `rhyme-btn is-collide${isPinned ? ' is-pinned' : ''}`, isPinned ? 'Pinned ✓' : '+ Collide');
+      collideBtn.type = 'button';
+      collideBtn.addEventListener('click', () => {
+        this.toggleCollisionNode(targetNode, { openWisdom: false });
+      });
+
+      actions.append(jumpBtn, collideBtn);
+      card.appendChild(actions);
+      listEl.appendChild(card);
+    }
+  }
+
+  renderThoughtRhymesSection(rootEl, node) {
+    const sid = String(node.id);
+    const section = el('div', 'sd-section sd-rhymes-section');
+    const head = el('div', 'sd-rhymes-head');
+    head.appendChild(el('h3', 'sd-section-title', 'Thought Rhymes'));
+    head.appendChild(el('p', 'sd-rhymes-lead', 'You explored a similar thread…'));
+    section.appendChild(head);
+
+    const listEl = el('div', 'sd-rhymes-list');
+    section.appendChild(listEl);
+    rootEl.appendChild(section);
+
+    if (this.thoughtRhymesCache.has(sid)) {
+      this.renderThoughtRhymesList(listEl, this.thoughtRhymesCache.get(sid));
+      return;
+    }
+
+    const fallbackRhymes = this.computeLocalThoughtRhymes(node, 3);
+    this.renderThoughtRhymesList(listEl, fallbackRhymes);
+
+    const token = ++this.thoughtRhymesToken;
+    fetchJson(`/api/thought-rhymes?session_id=${encodeURIComponent(sid)}&limit=3`)
+      .then((data) => {
+        const rhymes = Array.isArray(data && data.rhymes) ? data.rhymes : [];
+        this.thoughtRhymesCache.set(sid, rhymes);
+        if (token !== this.thoughtRhymesToken) return;
+        if (!this.selection || this.selection.kind !== 'session' || this.selection.id !== sid) return;
+        if (this.dockEl.hidden || this.detailsEl.hidden) return;
+        this.renderThoughtRhymesList(listEl, rhymes);
+      })
+      .catch(() => {
+        this.thoughtRhymesCache.set(sid, fallbackRhymes);
+      });
   }
 }
 

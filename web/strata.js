@@ -646,7 +646,7 @@ function rockTexture(hex, seed) {
 // Engine seam: the unified studio boots Strata against a shared graph and a
 // caller-owned container, and drives it through the returned handle.
 //   { setActive, focus, reset, setAgents, bands, focusBand }
-export async function bootStrata({ graph: providedGraph, container: providedContainer, active = true, onSelect = null, onDepth = null, onCollisionToggle = null } = {}) {
+export async function bootStrata({ graph: providedGraph, container: providedContainer, active = true, onSelect = null, onDepth = null, onCollisionToggle = null, onHover = null } = {}) {
   let graph = providedGraph;
   if (!graph) {
     const res = await fetch('./local-graph.json', { cache: 'no-store' });
@@ -2389,6 +2389,62 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   let lastHoverPickTime = 0;
   let lastHoverPickX = -1e9;
   let lastHoverPickY = -1e9;
+  let hoveredSessionId = null;
+  let hoveredSessionNode = null;
+  let lastHoverScreenX = -1e9;
+  let lastHoverScreenY = -1e9;
+  const hoverProjVec = new THREE.Vector3();
+
+  function emitHoverState(force = false) {
+    if (!onHover) return;
+    if (!hoveredSessionId) {
+      if (force || lastHoverScreenX !== -1e9) {
+        lastHoverScreenX = -1e9;
+        lastHoverScreenY = -1e9;
+        onHover(null);
+      }
+      return;
+    }
+    const target = resolveSessionTarget(hoveredSessionId);
+    const node = hoveredSessionNode || (target && target.node) || null;
+    if (!target || !target.position || (node && !agentEnabled(node.agent))) {
+      hoveredSessionId = null;
+      hoveredSessionNode = null;
+      lastHoverScreenX = -1e9;
+      lastHoverScreenY = -1e9;
+      onHover(null);
+      return;
+    }
+    hoverProjVec.copy(target.position);
+    if (memoryField.hoverSpring && memoryField.hoveredId === hoveredSessionId) {
+      hoverProjVec.y += Number(memoryField.hoverSpring.lift || 0);
+    }
+    hoverProjVec.project(camera);
+    if (hoverProjVec.z < -1 || hoverProjVec.z > 1) {
+      if (force || lastHoverScreenX !== -1e9) {
+        lastHoverScreenX = -1e9;
+        lastHoverScreenY = -1e9;
+        onHover(null);
+      }
+      return;
+    }
+    const sx = (hoverProjVec.x * 0.5 + 0.5) * innerWidth;
+    const sy = (-hoverProjVec.y * 0.5 + 0.5) * innerHeight;
+    if (!force && Math.abs(sx - lastHoverScreenX) < 0.75 && Math.abs(sy - lastHoverScreenY) < 0.75) {
+      return;
+    }
+    lastHoverScreenX = sx;
+    lastHoverScreenY = sy;
+    onHover({ kind: 'session', id: hoveredSessionId, node, x: sx, y: sy });
+  }
+
+  function clearHoveredSession() {
+    if (!hoveredSessionId && lastHoverScreenX === -1e9) return;
+    hoveredSessionId = null;
+    hoveredSessionNode = null;
+    emitHoverState(true);
+  }
+
   renderer.domElement.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; });
   renderer.domElement.addEventListener('pointermove', (e) => {
     // Hover picking is presentation-only; cap it near 30 Hz and ignore sub-2px
@@ -2426,6 +2482,17 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       hoverFloorTarget = 0;
     }
     memoryField.setHovered(best && best.kind === 'ember' ? best.hit.nodeId : null);
+    if (best && (best.kind === 'ember' || best.kind === 'live')) {
+      const nextNode = best.kind === 'live' ? best.hit.object.userData.session : best.hit.node;
+      const nextId = nextNode && nextNode.id !== undefined ? String(nextNode.id) : null;
+      if (nextId !== hoveredSessionId) {
+        hoveredSessionId = nextId;
+        hoveredSessionNode = nextNode;
+        emitHoverState(true);
+      }
+    } else {
+      clearHoveredSession();
+    }
     if (key !== hoveredClusterKey || qKey !== hoveredQuestionId || synKey !== hoveredSynthesisId) {
       hoveredClusterKey = key;
       hoveredQuestionId = qKey;
@@ -2442,6 +2509,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     hoveredObjectKey = null;
     hoverFloorTarget = 0;
     memoryField.setHovered(null);
+    clearHoveredSession();
     updateSynthesisTrailVisibility();
     updateClusterLabels();
     if (staticMode && engineActive) drawOnce();
@@ -2571,6 +2639,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     syncAwayFloorPoints();
     rebuildQuestionThreads({ triggerPulse: false });
     updateSynthesisTrailVisibility();
+    if (hoveredSessionId) emitHoverState(true);
   }
 
   const clock = new THREE.Clock();
@@ -2597,6 +2666,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     controls.update(dt);   // camera-controls needs delta for inertia/transitions
     enforceFloorClearance();
     composer.render();
+    if (hoveredSessionId) emitHoverState(false);
   }
   // One deterministic pose + immediate redraws for static captures.
   function drawOnce() {
@@ -2611,6 +2681,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     updateClusterLabels();
     updateDepthReadout();
     composer.render();
+    if (hoveredSessionId) emitHoverState(false);
   }
   function setActive(next) {
     const value = Boolean(next);
@@ -2622,9 +2693,12 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       lastDepthIndex = -2;       // re-report depth on resume
       if (staticMode && engineActive) drawOnce();
       else if (!staticMode && !rafId) rafId = requestAnimationFrame(frame);
-    } else if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
+    } else {
+      clearHoveredSession();
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
     }
   }
 
@@ -2689,6 +2763,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       hoverFloorActive = 0;
       floor.material.uniforms.uHoverActive.value = 0;
       memoryField.setHovered(null);
+      clearHoveredSession();
       applyFocusSelection(null);
       rebuildQuestionThreads({ triggerPulse: false });
       updateSynthesisTrailVisibility();

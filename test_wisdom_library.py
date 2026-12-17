@@ -1622,6 +1622,203 @@ class Phase3CollisionAndSynthesisTestCase(unittest.TestCase):
             tmp.cleanup()
 
 
+class ThoughtRhymesTestCase(unittest.TestCase):
+    @staticmethod
+    def _req(port: int, method: str, path: str, headers: dict[str, str] | None = None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=dict(headers or {}), method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_thought_rhymes_filtering_validation_and_boundary(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            tmp_root = Path(tmp.name)
+            now_ts = 1_780_000_000.0
+            day = 86400.0
+            graph_path = tmp_root / "local-graph.json"
+            graph = {
+                "generated_at": now_ts,
+                "nodes": [
+                    {
+                        "id": "hermes:anchor",
+                        "agent": "hermes",
+                        "title": "OAuth token refresh deadlock",
+                        "summary": "Investigating refresh rotation race across workers",
+                        "project": "auth-core",
+                        "start": now_ts - 1.0 * day,
+                        "end": now_ts - 0.5 * day,
+                        "size": 80,
+                        "cluster_id": 1,
+                    },
+                    {
+                        # Same agent, only 2d apart -> MUST BE EXCLUDED despite strong overlap
+                        "id": "hermes:recent-same-agent",
+                        "agent": "hermes",
+                        "title": "OAuth token refresh rotation fix",
+                        "summary": "Same week follow-up on refresh race",
+                        "project": "auth-core",
+                        "start": now_ts - 2.5 * day,
+                        "end": now_ts - 2.0 * day,
+                        "size": 60,
+                        "cluster_id": 1,
+                    },
+                    {
+                        # Different agent, same day -> INCLUDED (cross-agent)
+                        "id": "devin:cross-agent",
+                        "agent": "devin",
+                        "title": "Worker token refresh race condition",
+                        "summary": "Unit tests for OAuth refresh rotation",
+                        "project": "auth-core",
+                        "start": now_ts - 0.8 * day,
+                        "end": now_ts - 0.4 * day,
+                        "size": 55,
+                        "cluster_id": 1,
+                    },
+                    {
+                        # Same agent, >7d apart (22d) -> INCLUDED (>7d gap)
+                        "id": "hermes:old-rhyme",
+                        "agent": "hermes",
+                        "title": "Session token refresh race in proxy",
+                        "summary": "Earlier investigation of token expiry and deadlock",
+                        "project": "gateway",
+                        "start": now_ts - 22.5 * day,
+                        "end": now_ts - 22.0 * day,
+                        "size": 95,
+                        "cluster_id": 2,
+                    },
+                    {
+                        # Different agent + >7d apart (35d) + semantic edge -> INCLUDED
+                        "id": "claude:deep-rhyme",
+                        "agent": "claude",
+                        "title": "Auth boundary design spec",
+                        "summary": "Notes on token lease invariants",
+                        "project": "docs",
+                        "start": now_ts - 35.0 * day,
+                        "end": now_ts - 34.8 * day,
+                        "size": 40,
+                        "cluster_id": 3,
+                    },
+                    {
+                        # Routine cron node with matching keywords -> MUST BE EXCLUDED
+                        "id": "hermes:cron-watchdog",
+                        "agent": "claude",
+                        "title": "Watchdog OAuth token refresh check",
+                        "summary": "Automated daily pulse",
+                        "project": "auth-core",
+                        "source": "cron",
+                        "start": now_ts - 25.0 * day,
+                        "end": now_ts - 25.0 * day,
+                        "size": 5,
+                        "cluster_id": 1,
+                    },
+                    {
+                        # Zero semantic overlap despite >7d and different agent -> MUST BE EXCLUDED
+                        "id": "aside:unrelated",
+                        "agent": "aside",
+                        "title": "Sourdough fermentation schedule",
+                        "summary": "Baking hydration notes",
+                        "project": "kitchen",
+                        "start": now_ts - 40.0 * day,
+                        "end": now_ts - 40.0 * day,
+                        "size": 30,
+                        "cluster_id": 9,
+                    },
+                ],
+                "edges": [
+                    {"a": "hermes:anchor", "b": "hermes:recent-same-agent", "kind": "semantic", "weight": 0.99},
+                    {"a": "hermes:anchor", "b": "claude:deep-rhyme", "kind": "semantic", "weight": 0.91},
+                    {"a": "hermes:anchor", "b": "devin:cross-agent", "kind": "same_project", "weight": 0.8},
+                ],
+                "clusters": [
+                    {"id": "idea:1", "label": "Auth Core", "role": "Active Build", "count": 3},
+                    {"id": "idea:2", "label": "Gateway Proxy", "role": "Core Thesis", "count": 1},
+                    {"id": "idea:3", "label": "Boundary Specs", "role": "Core Thesis", "count": 1, "bridges": [{"target": "idea:1", "weight": 0.5}]},
+                    {"id": "idea:9", "label": "Kitchen", "role": "Exploration", "count": 1},
+                ],
+            }
+            graph_path.write_text(json.dumps(graph), encoding="utf-8")
+
+            service = WisdomService(
+                graph=LocalGraphIndex(graph_path),
+                personas=PersonaPool(roots=[tmp_root / "personas"]),
+                reader=FixtureTranscriptReader(),
+                shelf=LibraryShelf(tmp_root / "shelf"),
+                lens=LensRotator(complete_fn=deterministic_completion),
+                favorite_problems_path=tmp_root / "favorite-problems.json",
+            )
+            server = WisdomServer(port=0, service=service, web_root=REPO_ROOT / "web")
+            thread = threading.Thread(target=server.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                status, payload = self._req(
+                    server.port,
+                    "GET",
+                    "/api/thought-rhymes?session_id=hermes%3Aanchor&limit=3",
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["session_id"], "hermes:anchor")
+                self.assertEqual(payload["limit"], 3)
+                rhyme_ids = [r["id"] for r in payload["rhymes"]]
+                self.assertEqual(len(rhyme_ids), 3)
+                self.assertNotIn("hermes:recent-same-agent", rhyme_ids)
+                self.assertNotIn("hermes:cron-watchdog", rhyme_ids)
+                self.assertNotIn("aside:unrelated", rhyme_ids)
+                self.assertEqual(
+                    set(rhyme_ids),
+                    {"devin:cross-agent", "hermes:old-rhyme", "claude:deep-rhyme"},
+                )
+                for r in payload["rhymes"]:
+                    self.assertTrue(r["cross_agent"] or r["gap_days"] > 7.0)
+                    self.assertTrue(r["time_gap_label"])
+
+                # Custom limit=2
+                status, limited = self._req(
+                    server.port,
+                    "GET",
+                    "/api/thought-rhymes?session_id=hermes%3Aanchor&limit=2",
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(len(limited["rhymes"]), 2)
+
+                # Missing / empty / unknown session_id -> 400
+                for bad_path in (
+                    "/api/thought-rhymes",
+                    "/api/thought-rhymes?session_id=",
+                    "/api/thought-rhymes?session_id=does-not-exist",
+                    "/api/thought-rhymes?session_id=hermes%3Aanchor&limit=abc",
+                    "/api/thought-rhymes?session_id=hermes%3Aanchor&limit=0",
+                    "/api/thought-rhymes?session_id=hermes%3Aanchor&limit=99",
+                ):
+                    with self.subTest(path=bad_path):
+                        err_status, err_body = self._req(server.port, "GET", bad_path)
+                        self.assertEqual(err_status, 400)
+                        self.assertIn("error", err_body)
+
+                # Boundary 403 checks
+                for bad_headers in (
+                    {"Origin": "https://evil.example"},
+                    {"Host": "evil.example:8814"},
+                ):
+                    with self.subTest(headers=bad_headers):
+                        forb_status, _ = self._req(
+                            server.port,
+                            "GET",
+                            "/api/thought-rhymes?session_id=hermes%3Aanchor",
+                            headers=bad_headers,
+                        )
+                        self.assertEqual(forb_status, 403)
+            finally:
+                server.httpd.shutdown()
+                server.close()
+                thread.join(timeout=5)
+        finally:
+            tmp.cleanup()
+
+
 class ZPublicGraphIntegrityTestCase(unittest.TestCase):
     def test_public_graph_json_is_untouched(self) -> None:
         self.assertIsNotNone(_PUBLIC_GRAPH_HASH_BEFORE, "web/graph.json was not readable at test start")
