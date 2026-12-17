@@ -16,6 +16,21 @@ const RE_FRICTION = /\b(error|fail(?:ed|ure)?|block(?:ed|er)?|lockout|watchdog|a
 const RE_CREATIVE = /\b(story|narrative|ui|ux|design|persona|visual|shader|studio|css|canvas|render|color|theme|art|video|film|inside out|voice|essay|post|thread|copy|prose)\b/i;
 const RE_ARCH = /\b(system|arch(?:itecture)?|code|debug|spec|build|repo|fix|test|implement|api|server|worker|schema|db|sql|cli|refactor|deploy|pipeline|infra|git|pr|commit)\b/i;
 const RE_SHIPPED = /\b(build|repo|fix|test|implement|spec|ship(?:ped)?|merge|pr|commit|deploy|refactor|feature)\b/i;
+const ROUTINE_KEYWORDS = [
+  'routine ledger',
+  'fleet health',
+  'watchdog',
+  'daily pulse',
+  'daily tidy',
+  'self-review',
+  'crumpet-unlock-watch',
+  'marketplace deal scan',
+  'fleet-consolidation-scout',
+  'dispatcher',
+  'market desk',
+  'routine ping'
+];
+const SIGNAL_ROLES = new Set(['core thesis', 'active build', 'unresolved knot']);
 
 function smoothstep01(edge0, edge1, x) {
   const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
@@ -173,8 +188,8 @@ const ORB_FRAGMENT = /* glsl */`
     vec3 rimCyan = vec3(0.38, 0.72, 0.95);
     float rimDir = smoothstep(-0.2, 0.8, dot(N, L));
 
-    if (dist > 16.0) {
-      // FAR LOD: velvety radial subsurface cloud + a very slow breathing glow.
+    if (dist > 28.0) {
+      // FAR LOD (Survey): velvety radial subsurface cloud + a very slow breathing glow.
       float breathe = 1.0 + 0.045 * sin(uTime * 0.55 + vSeed * 17.0);
       float velvetCore = smoothstep(0.10, 0.58, ndv);
       float glow = velvetCore * 0.60 * breathe + fresnel * 0.24;
@@ -194,8 +209,8 @@ const ORB_FRAGMENT = /* glsl */`
       return;
     }
 
-    // NEAR LOD (<= 16): Inside Out glass refraction + 2-tone marbling
-    float detail = 1.0 - smoothstep(2.5, 16.0, dist);
+    // NEAR / MID LOD (<= 28, Step inside): Inside Out glass refraction + 2-tone marbling
+    float detail = 1.0 - smoothstep(3.5, 28.0, dist);
     float octaves = mix(1.0, 3.0, detail);
     float swirlScale = mix(2.0, 3.2, detail);
 
@@ -269,11 +284,25 @@ export class MemoryField {
     this.hash01 = options.hash01;
 
     this.colorMode = options.colorMode === 'agent' ? 'agent' : 'value';
+    this.clustersById = new Map();
+    if (Array.isArray(options.clusters)) {
+      for (const c of options.clusters) {
+        if (!c || c.id === undefined || c.id === null) continue;
+        const key = String(c.id);
+        this.clustersById.set(key, c);
+        this.clustersById.set(key.replace(/^idea:/, ''), c);
+        if (!key.startsWith('idea:')) this.clustersById.set(`idea:${key}`, c);
+      }
+    }
     this.agentFilter = null;
     this.shelfCitedIds = new Set();
+    this.synthesizedParentIds = new Set();
+    this.collisionIds = new Set();
     this.highlightIds = new Set();
+    this.awayIds = new Set();
     this.highlightAccent = new THREE.Color('#ffd66b');
     this.liveOverrides = new Set();
+    this.sedimentCount = 0;
 
     // Pass 2 tactile state: hover/focus hold-up spring, neighbor nudge, focus dim.
     this.hoveredId = null;
@@ -381,16 +410,45 @@ export class MemoryField {
     };
   }
 
-  _classifyValue(node, textBlob, ageDays, isShelfCited) {
+  _clusterForNode(node) {
+    if (!node || node.cluster_id === undefined || node.cluster_id === null) return null;
+    const key = String(node.cluster_id);
+    return this.clustersById.get(key)
+      || this.clustersById.get(key.replace(/^idea:/, ''))
+      || this.clustersById.get(`idea:${key}`)
+      || null;
+  }
+
+  _clusterRole(node, cluster) {
+    const raw = (cluster && cluster.role) || (node && node.cluster_role) || '';
+    return String(raw).trim();
+  }
+
+  _isSedimentNode(node, cluster, isLive, isShelfCited, isSynthParent) {
+    if (isLive || isShelfCited || isSynthParent) return false;
+    const roleLower = this._clusterRole(node, cluster).toLowerCase();
+    if (roleLower === 'routine') return true;
+    if (String((node && node.source) || '').trim().toLowerCase() === 'cron') return true;
+    const size = Number((node && node.size) || 0);
+    if (size <= 1) return true;
+    const title = String((node && node.title) || '');
+    const hay = `${title} ${(node && node.project) || ''}`.toLowerCase();
+    if (ROUTINE_KEYWORDS.some((kw) => hay.includes(kw))) return true;
+    if (size <= 4 && /\bping\b/i.test(title)) return true;
+    return false;
+  }
+
+  _classifyValue(node, textBlob, ageDays, isShelfCited, clusterRole = '', isSediment = false) {
+    if (isSediment) return 'smoked';
     const size = Number(node.size) || 0;
     const isLive = Boolean(node.live) || this.liveOverrides.has(String(node.id));
     if (isLive || isShelfCited || size >= 200) {
       return 'joy';
     }
     if (size < 15 || (ageDays > 60 && size < 40)) {
-      return 'smoked';
+      return clusterRole.toLowerCase() === 'unresolved knot' ? 'friction' : 'smoked';
     }
-    if (RE_FRICTION.test(textBlob)) {
+    if (RE_FRICTION.test(textBlob) || clusterRole.toLowerCase() === 'unresolved knot') {
       return 'friction';
     }
     if (RE_CREATIVE.test(textBlob)) {
@@ -403,7 +461,10 @@ export class MemoryField {
   }
 
   _classifyShape(record) {
-    if (record.isShelfCited || record.isLive || record.size >= 200) {
+    if (record.isSediment) {
+      return 0; // Sediment rests as small low-contrast floor pebbles
+    }
+    if (record.isShelfCited || record.isSynthParent || record.isLive || record.size >= 200) {
       return 1; // Insight Crystal
     }
     if (record.size >= 50 && (record.agent === 'devin' || record.hasShippedSignal)) {
@@ -414,9 +475,17 @@ export class MemoryField {
 
   _initNodes() {
     const maxR = this.radius - 2.5;
+    let sedimentCount = 0;
     for (let i = 0; i < this.nodes.length; i += 1) {
       const n = this.nodes[i];
       const id = String(n.id);
+      const cluster = this._clusterForNode(n);
+      const clusterRole = this._clusterRole(n, cluster);
+      const isSignalRole = SIGNAL_ROLES.has(clusterRole.toLowerCase());
+      const isLive = Boolean(n.live);
+      const isSediment = this._isSedimentNode(n, cluster, isLive, false, false);
+      if (isSediment) sedimentCount += 1;
+
       let x = (Number.isFinite(n.sx) ? n.sx : 0) * 1.2;
       let z = (Number.isFinite(n.sz) ? n.sz : 0) * 1.2;
       x += (this.hash01(id, 3) - 0.5) * 2.6;
@@ -429,7 +498,22 @@ export class MemoryField {
 
       const bi = this.bandIndex(n.start);
       if (this.bands[bi]) this.bands[bi].count += 1;
-      const y = this.yForTime(n.start) - this.hash01(id, 7) * 0.25;
+      let y = this.yForTime(n.start) - this.hash01(id, 7) * 0.25;
+
+      // Munger Entropy vs. Signal: sink quarantined Routine & 1-turn noise
+      // into warm outer-rim floor sediment, keeping Signal threads elevated.
+      if (isSediment) {
+        const ang = r > 0.05 ? Math.atan2(z, x) : (this.hash01(id, 11) * Math.PI * 2);
+        const rimMin = this.radius * 0.72;
+        const rimMax = this.radius - 1.35;
+        const rimR = rimMin + this.hash01(id, 9) * (rimMax - rimMin);
+        x = Math.cos(ang) * rimR;
+        z = Math.sin(ang) * rimR;
+        y = this.floorY + 0.35 + this.hash01(id, 7) * 1.85;
+      } else if (isSignalRole) {
+        y += 0.24;
+      }
+
       const depthNorm = Math.min(1, Math.max(0, (this.surfaceY - y) / this.depthRange));
 
       this.positions[i * 3] = x;
@@ -437,19 +521,28 @@ export class MemoryField {
       this.positions[i * 3 + 2] = z;
 
       const sizeVal = Math.max(0, Number(n.size) || 0);
-      const radiusScale = 0.5 + Math.log1p(sizeVal) * 0.13;
+      const radiusScale = isSediment
+        ? (0.30 + Math.log1p(sizeVal) * 0.06)
+        : (0.52 + Math.log1p(sizeVal) * 0.135);
       const glow = this.ageFactor(bi);
-      const isLive = Boolean(n.live);
       const ageDays = Math.max(0, (this.now - (n.end || n.start || this.now)) / 86400);
       const tags = Array.isArray(n.tags) ? n.tags.join(' ') : '';
       const textBlob = `${n.title || ''} ${n.summary || ''} ${n.project || ''} ${tags}`;
-      const valueKey = this._classifyValue(n, textBlob, ageDays, false);
+      const valueKey = this._classifyValue(n, textBlob, ageDays, false, clusterRole, isSediment);
 
       const rec = {
         index: i,
         id,
         node: n,
         agent: n.agent || 'hermes',
+        clusterRole,
+        isSignalRole,
+        isSediment,
+        basePosition: new THREE.Vector3(
+          Number.isFinite(n.sx) ? n.sx * 1.2 : x,
+          this.yForTime(n.start) - this.hash01(id, 7) * 0.25,
+          Number.isFinite(n.sz) ? n.sz * 1.2 : z
+        ),
         size: sizeVal,
         radiusScale,
         position: new THREE.Vector3(x, y, z),
@@ -458,9 +551,10 @@ export class MemoryField {
         ageDays,
         depthNorm,
         seed: this.hash01(id, 13),
-        churn: isLive ? 1.0 : (bi === 0 ? 0.45 : Math.max(0.04, glow * 0.3)),
+        churn: isSediment ? 0.015 : (isLive ? 1.0 : (bi === 0 ? 0.45 : Math.max(0.04, glow * 0.3))),
         isLive,
         isShelfCited: false,
+        isSynthParent: false,
         hasShippedSignal: RE_SHIPPED.test(textBlob),
         textBlob,
         valueKey
@@ -471,9 +565,11 @@ export class MemoryField {
         node: n,
         position: rec.position,
         size: radiusScale,
-        index: i
+        index: i,
+        record: rec
       });
     }
+    this.sedimentCount = sedimentCount;
   }
 
   _agentEnabled(agent) {
@@ -483,19 +579,23 @@ export class MemoryField {
   _computeColors(rec, citedVisible) {
     const colA = this._tmpColA;
     const colB = this._tmpColB;
-    const isShipped = rec.size >= 50 && (rec.agent === 'devin' || rec.hasShippedSignal);
-    const isCore = rec.valueKey === 'joy' || rec.isShelfCited || rec.isLive || rec.size >= 200;
-    const isLuminous = isCore || isShipped;
+    const isShipped = !rec.isSediment && rec.size >= 50 && (rec.agent === 'devin' || rec.hasShippedSignal);
+    const isCore = !rec.isSediment && (rec.valueKey === 'joy' || rec.isShelfCited || rec.isSynthParent || rec.isLive || rec.size >= 200);
+    const isLuminous = isCore || isShipped || (!rec.isSediment && rec.isSignalRole);
     const obsidian = this._obsidianColor || (this._obsidianColor = new THREE.Color('#261d22'));
     const cyanRim = this._cyanRimColor || (this._cyanRimColor = new THREE.Color('#5a4f62'));
     const warmGold = this._warmGoldColor || (this._warmGoldColor = new THREE.Color('#ffd56b'));
+    const collisionCyan = this._collisionCyan || (this._collisionCyan = new THREE.Color('#7ceeff'));
 
-    if (this.colorMode === 'agent') {
+    if (rec.isSediment) {
+      colA.set('#5c463c').lerp(obsidian, 0.64).multiplyScalar(0.30);
+      colB.set('#44342d').multiplyScalar(0.24);
+    } else if (this.colorMode === 'agent') {
       const bandHex = (this.bands[rec.bandIdx] && this.bands[rec.bandIdx].hex) || '#ffb44f';
       colA.set(this.agentHex[rec.agent] || '#ffffff').lerp(new THREE.Color(bandHex), 0.35);
       if (isLuminous) {
-        colA.multiplyScalar(rec.bandIdx === 0 ? 1.35 : 0.42 + rec.glow * 0.65);
-        colB.copy(colA).lerp(warmGold, rec.isLive || rec.isShelfCited ? 0.5 : 0.28);
+        colA.multiplyScalar(rec.bandIdx === 0 ? 1.35 : 0.48 + rec.glow * 0.65);
+        colB.copy(colA).lerp(warmGold, rec.isLive || rec.isShelfCited || rec.isSynthParent ? 0.5 : 0.28);
       } else {
         colA.lerp(obsidian, 0.56).multiplyScalar(rec.bandIdx === 0 ? 0.78 : 0.42 + rec.glow * 0.16);
         colB.copy(colA).lerp(cyanRim, 0.28);
@@ -511,20 +611,23 @@ export class MemoryField {
         colA.multiplyScalar(routineScale);
         colB.copy(colA).lerp(cyanRim, 0.28);
       } else if (rec.valueKey === 'joy') {
-        colA.multiplyScalar(rec.isLive || rec.isShelfCited ? 1.45 : 1.05 + rec.glow * 0.3);
+        colA.multiplyScalar(rec.isLive || rec.isShelfCited || rec.isSynthParent ? 1.45 : 1.05 + rec.glow * 0.3);
         colB.set('#fff4cc').multiplyScalar(1.2);
       } else if (isShipped) {
         colA.multiplyScalar(rec.bandIdx === 0 ? 1.25 : 0.55 + rec.glow * 0.65);
         colA.lerp(warmGold, 0.38);
         colB.set('#fff0c2').multiplyScalar(1.15);
       } else {
-        colA.multiplyScalar(rec.bandIdx === 0 ? 1.32 : 0.42 + rec.glow * 0.72);
-        const ribbonTint = rec.isShelfCited || rec.size >= 120 ? '#ffd56b' : '#ffffff';
-        colB.copy(colA).lerp(new THREE.Color(ribbonTint), rec.size >= 120 ? 0.42 : 0.2);
+        colA.multiplyScalar(rec.bandIdx === 0 ? 1.32 : 0.52 + rec.glow * 0.70);
+        const ribbonTint = rec.isShelfCited || rec.isSynthParent || rec.size >= 120 ? '#ffd56b' : '#ffffff';
+        colB.copy(colA).lerp(new THREE.Color(ribbonTint), rec.size >= 120 ? 0.42 : 0.24);
       }
     }
 
-    if (citedVisible) {
+    if (this._agentEnabled(rec.agent) && this.collisionIds.has(rec.id)) {
+      colA.lerp(collisionCyan, 0.42).multiplyScalar(1.38);
+      colB.copy(warmGold).multiplyScalar(1.32);
+    } else if (citedVisible) {
       if (this._agentEnabled(rec.agent) && this.highlightIds.has(rec.id)) {
         colA.lerp(this.highlightAccent, 0.55).multiplyScalar(1.35);
         colB.lerp(new THREE.Color('#ffffff'), 0.45).multiplyScalar(1.35);
@@ -532,6 +635,12 @@ export class MemoryField {
         colA.multiplyScalar(0.58);
         colB.multiplyScalar(0.58);
       }
+    } else if (this.awayIds.has(rec.id) && this._agentEnabled(rec.agent)) {
+      colA.lerp(warmGold, 0.48).multiplyScalar(1.32);
+      colB.set('#fff4cc').multiplyScalar(1.22);
+    } else if (this.synthesizedParentIds.has(rec.id) && this._agentEnabled(rec.agent)) {
+      colA.lerp(warmGold, 0.34).multiplyScalar(1.24);
+      colB.lerp(collisionCyan, 0.35).multiplyScalar(1.18);
     }
   }
 
@@ -572,9 +681,21 @@ export class MemoryField {
       bucket.aDepth[slot] = rec.depthNorm;
       bucket.aHover[slot] = 0;
       bucket.aFocus[slot] = this._isRecordFocused(rec) ? 1.0 : 0.0;
-      const isHighlighted = citedVisible && this._agentEnabled(rec.agent) && this.highlightIds.has(rec.id);
-      const isLuminous = rec.valueKey === 'joy' || rec.isShelfCited || rec.isLive || rec.size >= 200 || bucketIdx === 2;
-      bucket.aEmphasis[slot] = isHighlighted ? 2.0 : (citedVisible ? 0.25 : (isLuminous ? 1.0 : 0.0));
+      const isCollision = enabled && this.collisionIds.has(rec.id);
+      const isHighlighted = citedVisible && enabled && this.highlightIds.has(rec.id);
+      const isAway = !citedVisible && enabled && this.awayIds.has(rec.id);
+      const isSynthParent = enabled && this.synthesizedParentIds.has(rec.id);
+      const isLuminous = !rec.isSediment
+        && (rec.valueKey === 'joy' || rec.isShelfCited || isSynthParent || rec.isLive || rec.size >= 200 || bucketIdx === 2 || rec.isSignalRole);
+      bucket.aEmphasis[slot] = isCollision
+        ? 1.95
+        : (isHighlighted
+          ? 2.0
+          : (citedVisible
+            ? 0.25
+            : (isAway
+              ? 1.85
+              : (rec.isSediment ? 0.0 : (isLuminous ? 1.0 : 0.22)))));
 
       this._computeColors(rec, citedVisible);
       bucket.aColorA[slot * 3] = this._tmpColA.r;
@@ -604,7 +725,9 @@ export class MemoryField {
   }
 
   _isRecordFocused(rec) {
-    if (!this.focusSelection) return true;
+    if (!this.focusSelection) {
+      return this.awayIds.size ? this.awayIds.has(rec.id) : true;
+    }
     if (this._focusedIds.has(rec.id)) return true;
     if (this._focusedClusterKeys.size) {
       const cid = rec.node && rec.node.cluster_id;
@@ -630,6 +753,11 @@ export class MemoryField {
     this._focusedClusterKeys = new Set();
     const id = sel.id !== undefined && sel.id !== null ? String(sel.id) : null;
     if (id) this._focusedIds.add(id);
+    if (Array.isArray(sel.ids)) {
+      for (const mid of sel.ids) {
+        if (mid !== undefined && mid !== null) this._focusedIds.add(String(mid));
+      }
+    }
     let center = null;
     const target = id ? this.byId.get(id) : null;
     if (target) {
@@ -849,6 +977,11 @@ export class MemoryField {
     return target ? target.position : null;
   }
 
+  isSediment(nodeId) {
+    const target = this.byId.get(String(nodeId));
+    return Boolean(target && target.record && target.record.isSediment);
+  }
+
   getNodeTarget(nodeId) {
     return this.byId.get(String(nodeId)) || null;
   }
@@ -874,6 +1007,35 @@ export class MemoryField {
     this._rebuildInstances();
   }
 
+  setCollisionIds(ids) {
+    this.collisionIds = new Set((ids || []).map(String));
+    this._rebuildInstances();
+  }
+
+  setSynthesizedParentIds(ids) {
+    this.synthesizedParentIds = new Set((ids || []).map(String));
+    for (const rec of this.records) {
+      rec.isSynthParent = this.synthesizedParentIds.has(rec.id);
+      if (rec.isSynthParent) {
+        rec.isSediment = false;
+      }
+      rec.valueKey = this._classifyValue(
+        rec.node,
+        rec.textBlob,
+        rec.ageDays,
+        rec.isShelfCited || rec.isSynthParent,
+        rec.clusterRole,
+        rec.isSediment
+      );
+    }
+    this._rebuildInstances();
+  }
+
+  setAwayIds(ids) {
+    this.awayIds = new Set((ids || []).map(String));
+    this._rebuildInstances();
+  }
+
   setLiveSessions(sessions) {
     this.liveOverrides.clear();
     const list = Array.isArray(sessions) ? sessions : [];
@@ -885,7 +1047,15 @@ export class MemoryField {
     for (const rec of this.records) {
       const nextLive = Boolean(rec.node.live) || this.liveOverrides.has(rec.id);
       rec.isLive = nextLive;
-      rec.valueKey = this._classifyValue(rec.node, rec.textBlob, rec.ageDays, rec.isShelfCited);
+      if (nextLive) rec.isSediment = false;
+      rec.valueKey = this._classifyValue(
+        rec.node,
+        rec.textBlob,
+        rec.ageDays,
+        rec.isShelfCited || rec.isSynthParent,
+        rec.clusterRole,
+        rec.isSediment
+      );
     }
     this._rebuildInstances();
   }
@@ -894,7 +1064,14 @@ export class MemoryField {
     this.shelfCitedIds = new Set((ids || []).map(String));
     for (const rec of this.records) {
       rec.isShelfCited = this.shelfCitedIds.has(rec.id);
-      rec.valueKey = this._classifyValue(rec.node, rec.textBlob, rec.ageDays, rec.isShelfCited);
+      rec.valueKey = this._classifyValue(
+        rec.node,
+        rec.textBlob,
+        rec.ageDays,
+        rec.isShelfCited || rec.isSynthParent,
+        rec.clusterRole,
+        rec.isSediment
+      );
     }
     this._rebuildInstances();
   }
@@ -953,7 +1130,7 @@ export class MemoryField {
       this.hoverSpring.scaleBoost = this._springValue * 0.28;
       this.hoverSpring.vel = this._springVel;
 
-      const focusTarget = this.focusSelection ? 0.55 : 0;
+      const focusTarget = this.focusSelection ? 0.55 : (this.awayIds.size ? 0.45 : 0);
       const focusRate = 1 - Math.exp(-10 * delta);
       this.focusDim += (focusTarget - this.focusDim) * focusRate;
       if (Math.abs(this.focusDim - focusTarget) < 0.001) this.focusDim = focusTarget;

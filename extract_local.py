@@ -572,6 +572,8 @@ class ClusterRoleClassifier:
 class ClusterNamer:
     """Optionally refines cluster labels via group/free-lane with local caching."""
 
+    TENSION_ROLES = frozenset({"Core Thesis", "Unresolved Knot"})
+
     def __init__(self, cache_path=CLUSTER_NAME_CACHE, enabled=True):
         self.cache_path = Path(cache_path)
         self.enabled = bool(enabled and LocalGatewayLane is not None)
@@ -632,28 +634,59 @@ class ClusterNamer:
                     break
         return titles
 
-    @staticmethod
-    def _signature(titles):
-        raw = "\n".join(titles).encode("utf-8")
+    @classmethod
+    def _signature(cls, titles, role=None):
+        prefix = f"{role}:tension-v1\n" if role in cls.TENSION_ROLES else ""
+        raw = (prefix + "\n".join(titles)).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:16]
 
-    @staticmethod
-    def _clean_name(raw, fallback):
+    @classmethod
+    def _clean_name(cls, raw, fallback, role=None):
         if not raw:
             return fallback
         line = str(raw).strip().splitlines()[0].strip()
         line = line.strip("\"'`*_#:- ")
         line = WHITESPACE_RE.sub(" ", line).strip()
         words = line.split()
-        if not (1 <= len(words) <= 7) or len(line) > 64:
+        is_tension = role in cls.TENSION_ROLES
+        max_words = 12 if is_tension else 7
+        max_chars = 96 if is_tension else 64
+        if not (1 <= len(words) <= max_words) or len(line) > max_chars:
             return fallback
         return line
 
-    def name_cluster(self, member_nodes, fallback_label):
+    @staticmethod
+    def build_prompt(titles, fallback_label, role=None):
+        bullet_list = "\n".join(f"- {t}" for t in titles)
+        if role == "Core Thesis":
+            return (
+                "Name this Core Thesis cluster as a single crisp open question, central thesis claim, "
+                "or unresolved design tension (4 to 9 words). Avoid flat topic nouns like 'Memory & Tools'; "
+                "capture the live question or claim these sessions keep circling (end with '?' if a question). "
+                "Return ONLY the line, no quotes or markdown.\n\n"
+                f"Top session titles:\n{bullet_list}\n\nFallback keywords: {fallback_label}"
+            )
+        if role == "Unresolved Knot":
+            return (
+                "Name this Unresolved Knot cluster as a single sharp open friction question or tension "
+                "(4 to 9 words, ending with '?' if a question). Avoid flat topic nouns like 'Auth & Errors'; "
+                "name what keeps breaking, colliding, or stalling across these sessions. "
+                "Return ONLY the line, no quotes or markdown.\n\n"
+                f"Top session titles:\n{bullet_list}\n\nFallback keywords: {fallback_label}"
+            )
+        return (
+            "Name this cluster of related software/research sessions in 3 to 5 crisp, "
+            "human-readable words (Title Case). Return ONLY the label, no quotes or punctuation.\n\n"
+            f"Top session titles:\n{bullet_list}\n\nFallback keywords: {fallback_label}"
+        )
+
+    def name_cluster(self, member_nodes, fallback_label, role=None):
+        if not self.enabled:
+            return fallback_label
         titles = self._top_titles(member_nodes, limit=10)
         if not titles:
             return fallback_label
-        sig = self._signature(titles)
+        sig = self._signature(titles, role=role)
         cached = self._cache.get(sig)
         if isinstance(cached, str) and cached.strip():
             return cached.strip()
@@ -662,15 +695,10 @@ class ClusterNamer:
         if lane is None:
             return fallback_label
 
-        bullet_list = "\n".join(f"- {t}" for t in titles)
-        prompt = (
-            "Name this cluster of related software/research sessions in 3 to 5 crisp, "
-            "human-readable words (Title Case). Return ONLY the label, no quotes or punctuation.\n\n"
-            f"Top session titles:\n{bullet_list}\n\nFallback keywords: {fallback_label}"
-        )
+        prompt = self.build_prompt(titles, fallback_label, role=role)
         try:
             raw = lane.complete(prompt, max_tokens=48, temperature=0.2)
-            cleaned = self._clean_name(raw, fallback_label)
+            cleaned = self._clean_name(raw, fallback_label, role=role)
             if cleaned != fallback_label:
                 self._cache[sig] = cleaned
                 self._dirty = True
@@ -1043,7 +1071,8 @@ def compute_semantic_layout(nodes, max_vocab=6000, svd_dims=24, use_llm=True):
         )
 
         fallback_label = labels_by_c[c]
-        label = namer.name_cluster(member_nodes, fallback_label)
+        preliminary_role = role_classifier.classify(member_nodes, min_s, max_s, label=fallback_label)
+        label = namer.name_cluster(member_nodes, fallback_label, role=preliminary_role)
         role = role_classifier.classify(member_nodes, min_s, max_s, label=label)
 
         pos_c = c_id_to_pos[c]

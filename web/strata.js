@@ -10,6 +10,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { SessionHighlight } from './session-highlight.js';
 import { MemoryField } from './memory-field.js';
+import { QuestionMatcher } from './question-gravity.js';
 
 CameraControls.install({ THREE });
 
@@ -321,6 +322,7 @@ const WEDGE = THREE.MathUtils.degToRad(105); // cutaway facing the camera
 
 // ---- analytic shader sources (zero raymarch loops, zero shadow maps) -----
 const PEDESTAL_POOL_MAX = 16;
+const AWAY_HALO_MAX = 5;
 
 const SHADER_NOISE = `
   float hash21(vec2 p) {
@@ -411,6 +413,9 @@ const FLOOR_FRAG = `
   uniform vec4 uPedestals[${PEDESTAL_POOL_MAX}];
   uniform vec3 uHoverPos;
   uniform float uHoverActive;
+  uniform vec4 uAwayPoints[${AWAY_HALO_MAX}];
+  uniform float uAwayActive;
+  uniform float uPoolBoost;
   varying vec3 vWorldPos;
   varying vec3 vWorldNormal;
   void main() {
@@ -427,13 +432,26 @@ const FLOOR_FRAG = `
     for (int i = 0; i < ${PEDESTAL_POOL_MAX}; i++) {
       vec4 ped = uPedestals[i];
       float hd = max(length(vWorldPos.xz - ped.xz) - ped.w, 0.0);
-      float vy = (vWorldPos.y - ped.y) * 0.22;
+      float vy = (vWorldPos.y - ped.y) * 0.045;
       float d = length(vec2(hd, vy));
-      ao *= smoothstep(0.0, 0.85, d);
-      bounce += vec3(1.0, 0.80, 0.42) * exp(-d * 1.35) * 0.5;
+      ao *= smoothstep(0.0, 0.95, d);
+      bounce += vec3(1.0, 0.80, 0.42) * exp(-d * 1.15) * 0.48 * uPoolBoost;
     }
     vec3 col = base * mix(0.42, 1.0, ao);
     col += bounce;
+    // Morning Focus Ring: warm golden SDF floor halos under "Since away" threads.
+    if (uAwayActive > 0.001) {
+      vec3 awayGlow = vec3(0.0);
+      for (int i = 0; i < ${AWAY_HALO_MAX}; i++) {
+        vec4 apt = uAwayPoints[i];
+        if (apt.w < 0.5) continue;
+        float ad = length(vWorldPos.xz - apt.xz);
+        float pool = exp(-ad * 0.45) * 0.52;
+        float haloRing = exp(-pow(ad - 2.6, 2.0) * 1.1) * 0.42;
+        awayGlow += vec3(1.0, 0.80, 0.36) * (pool + haloRing);
+      }
+      col += awayGlow * uAwayActive;
+    }
     // Dynamic warm amber SDF hover pool beneath the hovered marble/spire.
     float hoverDist = length(vWorldPos.xz - uHoverPos.xz);
     float hoverPool = exp(-hoverDist * 1.05) * 0.62 + smoothstep(3.6, 0.0, hoverDist) * 0.30;
@@ -459,11 +477,12 @@ const SKY_FRAG = `
   varying vec3 vDir;
   void main() {
     float h = normalize(vDir).y * 0.5 + 0.5;
-    vec3 horizon = vec3(0.16, 0.09, 0.08); // warm umber #291714
-    vec3 zenith = vec3(0.08, 0.06, 0.13);  // deep plum-indigo #140f20
+    // Values are linear because OutputPass applies the sRGB transform.
+    vec3 horizon = vec3(0.022, 0.009, 0.007); // warm umber #291714
+    vec3 zenith = vec3(0.007, 0.005, 0.014);  // deep plum-indigo #140f20
     float dusk = smoothstep(0.08, 0.62, h);
     vec3 col = mix(horizon, zenith, dusk);
-    col += vec3(0.16, 0.07, 0.025) * pow(1.0 - abs(normalize(vDir).y), 5.0);
+    col += vec3(0.030, 0.010, 0.004) * pow(1.0 - abs(normalize(vDir).y), 5.0);
     gl_FragColor = vec4(col, 1.0);
   }
 `;
@@ -488,24 +507,25 @@ const GROUND_FRAG = `
     float r = length(xz);
     // Plush umber-plum matte-satin earth with fine procedural grain.
     float grain = fbm(xz * 0.16) * 0.65 + fbm(xz * 0.72) * 0.35;
-    vec3 center = vec3(0.17, 0.10, 0.07);   // #2b1912
-    vec3 outer = vec3(0.14, 0.086, 0.12);   // #24161e
+    // Linear-space earth tones (OutputPass converts to sRGB).
+    vec3 center = vec3(0.024, 0.010, 0.006);   // #2b1912
+    vec3 outer = vec3(0.017, 0.008, 0.012);    // #24161e
     vec3 col = mix(center, outer, smoothstep(18.0, 155.0, r));
     col *= 0.82 + grain * 0.30;
     // Candlelit golden spill spreading out from the chamber island.
     float spill = exp(-r * 0.035);
-    col += vec3(1.0, 0.52, 0.18) * spill * 0.15;
+    col += vec3(1.0, 0.32, 0.07) * spill * 0.10;
     // Faint radial pathway lines, warm and broken like Headquarters island paths.
     float theta = atan(xz.y, xz.x);
     float path = pow(max(cos(theta * 7.0), 0.0), 24.0);
     path *= smoothstep(210.0, 54.0, r) * smoothstep(36.0, 52.0, r);
-    col += vec3(0.72, 0.32, 0.11) * path * (0.10 + grain * 0.10);
+    col += vec3(0.45, 0.10, 0.018) * path * (0.10 + grain * 0.10);
     // Settle into plum dusk instead of a hard circular edge, then melt into
     // the same exponential twilight haze used by the rest of the scene.
-    col = mix(col, vec3(0.09, 0.065, 0.11), smoothstep(145.0, 220.0, r) * 0.75);
+    col = mix(col, vec3(0.010, 0.006, 0.014), smoothstep(145.0, 220.0, r) * 0.75);
     float fogDepth = length(cameraPosition - vWorldPos);
     float fogFactor = 1.0 - exp(-0.0085 * 0.0085 * fogDepth * fogDepth);
-    col = mix(col, vec3(0.122, 0.078, 0.086), clamp(fogFactor, 0.0, 1.0));
+    col = mix(col, vec3(0.014, 0.007, 0.008), clamp(fogFactor, 0.0, 1.0));
     gl_FragColor = vec4(col, 1.0);
   }
 `;
@@ -626,7 +646,7 @@ function rockTexture(hex, seed) {
 // Engine seam: the unified studio boots Strata against a shared graph and a
 // caller-owned container, and drives it through the returned handle.
 //   { setActive, focus, reset, setAgents, bands, focusBand }
-export async function bootStrata({ graph: providedGraph, container: providedContainer, active = true, onSelect = null, onDepth = null } = {}) {
+export async function bootStrata({ graph: providedGraph, container: providedContainer, active = true, onSelect = null, onDepth = null, onCollisionToggle = null } = {}) {
   let graph = providedGraph;
   if (!graph) {
     const res = await fetch('./local-graph.json', { cache: 'no-store' });
@@ -903,6 +923,11 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   const hoverFloorPos = new THREE.Vector3(0, FLOOR_Y, 0);
   let hoverFloorTarget = 0;
   let hoverFloorActive = 0;
+  let awayFloorTarget = 0;
+  let awayFloorActive = 0;
+  let poolBoostActive = 0.85;
+  let perspectiveMode = 'survey';
+  let awayFocusIds = [];
   const floor = new THREE.Mesh(
     new THREE.CircleGeometry(R * 1.02, 96),
     new THREE.ShaderMaterial({
@@ -913,7 +938,12 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
           value: Array.from({ length: PEDESTAL_POOL_MAX }, () => new THREE.Vector4(9999, 0, 9999, 0.001))
         },
         uHoverPos: { value: new THREE.Vector3(0, FLOOR_Y, 0) },
-        uHoverActive: { value: 0 }
+        uHoverActive: { value: 0 },
+        uAwayPoints: {
+          value: Array.from({ length: AWAY_HALO_MAX }, () => new THREE.Vector4(0, 0, 0, 0))
+        },
+        uAwayActive: { value: 0 },
+        uPoolBoost: { value: 0.85 }
       },
       vertexShader: FLOOR_VERT,
       fragmentShader: FLOOR_FRAG
@@ -923,12 +953,80 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   floor.position.y = FLOOR_Y;
   scene.add(floor);
 
+  // Subtle Morning Focus Ring floor halos + gossamer drop-filaments (layer 1
+  // so the planar reflector stays free of clutter).
+  const awayHaloGroup = new THREE.Group();
+  awayHaloGroup.name = 'morning-focus-ring';
+  awayHaloGroup.visible = false;
+  awayHaloGroup.layers.set(1);
+  scene.add(awayHaloGroup);
+  const awayRingGeo = new THREE.RingGeometry(1.15, 2.55, 48);
+  const awayRingEntries = [];
+  for (let i = 0; i < AWAY_HALO_MAX; i += 1) {
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color('#ffd66b'),
+      transparent: true,
+      opacity: 0,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false
+    });
+    const ring = new THREE.Mesh(awayRingGeo, ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = FLOOR_Y + 0.06;
+    ring.layers.set(1);
+    ring.visible = false;
+
+    const lineGeo = new THREE.BufferGeometry();
+    const linePos = new Float32Array(6);
+    lineGeo.setAttribute('position', new THREE.BufferAttribute(linePos, 3));
+    const lineMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color('#ffd66b'),
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false
+    });
+    const line = new THREE.Line(lineGeo, lineMat);
+    line.layers.set(1);
+    line.visible = false;
+
+    awayHaloGroup.add(ring, line);
+    awayRingEntries.push({ ring, ringMat, line, lineGeo, linePos, lineMat, active: false });
+  }
+
   function updateHoverFloor(dt) {
     const rate = 1 - Math.exp(-Math.max(0, dt) * 12);
     hoverFloorActive += (hoverFloorTarget - hoverFloorActive) * rate;
     if (hoverFloorTarget === 0 && hoverFloorActive < 0.001) hoverFloorActive = 0;
     floor.material.uniforms.uHoverPos.value.copy(hoverFloorPos);
     floor.material.uniforms.uHoverActive.value = hoverFloorActive;
+  }
+
+  function updateAwayFloor(dt, t = 0) {
+    const rate = 1 - Math.exp(-Math.max(0, dt) * 8);
+    awayFloorActive += (awayFloorTarget - awayFloorActive) * rate;
+    if (awayFloorTarget === 0 && awayFloorActive < 0.001) awayFloorActive = 0;
+    const midTarget = (perspectiveMode === 'inside' || camera.position.y < SURFACE_Y + 6) ? 1.35 : 0.85;
+    poolBoostActive += (midTarget - poolBoostActive) * rate;
+    floor.material.uniforms.uAwayActive.value = awayFloorActive;
+    floor.material.uniforms.uPoolBoost.value = poolBoostActive;
+
+    const visible = awayFloorActive > 0.002;
+    awayHaloGroup.visible = visible;
+    if (!visible) return;
+    for (let i = 0; i < awayRingEntries.length; i += 1) {
+      const entry = awayRingEntries[i];
+      entry.ring.visible = entry.active;
+      entry.line.visible = entry.active;
+      if (!entry.active) continue;
+      const breathe = 1 + 0.06 * Math.sin(t * 1.4 + i * 1.1);
+      entry.ring.scale.setScalar(breathe);
+      entry.ringMat.opacity = (0.28 + 0.06 * Math.sin(t * 1.4 + i * 1.1)) * awayFloorActive;
+      entry.lineMat.opacity = 0.16 * awayFloorActive;
+    }
   }
 
   // 0.25x-resolution planar reflector disk over the honey-plum floor, with a
@@ -1016,13 +1114,17 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     agentHex: AGENT_HEX,
     radius: R,
     hash01,
-    colorMode
+    colorMode,
+    clusters
   });
   // Keep the dense instanced marble field out of the planar reflection pass.
   // Main camera has layer 1 enabled; the reflector virtual camera leaves it disabled.
   for (const bucket of memoryField.buckets) bucket.mesh.layers.set(1);
   const pos = memoryField.positions;
   const sessionHighlight = new SessionHighlight(scene);
+  const collisionHighlight = new SessionHighlight(scene, { maxPoints: 64 });
+  collisionHighlight.set([], '#7ceeff');
+  let collisionIds = [];
 
   // ---- the river of now ---------------------------------------------------
   const river = new THREE.Mesh(
@@ -1173,6 +1275,356 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     pedUniform[i].set(p.x, p.y, p.z, p.rad);
   }
 
+  // ---- Feynman "Twelve Favorite Problems": center/inner-ring Question Spires ----
+  const questionMatcher = new QuestionMatcher();
+  const questionClusterMap = new Map();
+  for (const c of clusters) {
+    if (!c || c.id === undefined || c.id === null) continue;
+    const key = String(c.id);
+    questionClusterMap.set(key, c);
+    questionClusterMap.set(key.replace(/^idea:/, ''), c);
+    if (!key.startsWith('idea:')) questionClusterMap.set(`idea:${key}`, c);
+  }
+
+  function makeQuestionHaloTexture() {
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 128;
+    const ctx = c.getContext('2d');
+    const grad = ctx.createRadialGradient(64, 64, 0, 64, 64, 62);
+    grad.addColorStop(0.0, 'rgba(255, 248, 224, 0.95)');
+    grad.addColorStop(0.28, 'rgba(255, 222, 138, 0.58)');
+    grad.addColorStop(0.62, 'rgba(245, 184, 92, 0.18)');
+    grad.addColorStop(1.0, 'rgba(245, 184, 92, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 128);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  const questionSpireGroup = new THREE.Group();
+  questionSpireGroup.name = 'standing-question-spires';
+  scene.add(questionSpireGroup);
+
+  const questionHaloTex = makeQuestionHaloTexture();
+  const questionShaftMat = new THREE.MeshStandardMaterial({
+    color: '#f9e3b2',
+    emissive: '#e5a443',
+    emissiveIntensity: 0.72,
+    roughness: 0.2,
+    metalness: 0.22,
+    transparent: true,
+    opacity: 0.50,
+    depthWrite: false,
+    flatShading: true
+  });
+  const questionCoreMat = new THREE.MeshStandardMaterial({
+    color: '#fff4d4',
+    emissive: '#ffd573',
+    emissiveIntensity: 1.25,
+    roughness: 0.25,
+    transparent: true,
+    opacity: 0.74,
+    depthWrite: false
+  });
+  const questionBaseMat = new THREE.MeshStandardMaterial({
+    color: '#3c3022',
+    emissive: '#a67b3a',
+    emissiveIntensity: 0.34,
+    roughness: 0.44,
+    metalness: 0.35,
+    transparent: true,
+    opacity: 0.72
+  });
+  const questionBaseGeo = new THREE.CylinderGeometry(0.88, 1.08, 0.28, 8);
+  const questionCrownGeo = new THREE.OctahedronGeometry(0.68, 0);
+
+  const MAX_QUESTION_THREADS = 128;
+  const MAX_THREADS_PER_SPIRE = 9;
+  const questionThreadPos = new Float32Array(MAX_QUESTION_THREADS * 6);
+  const questionThreadCol = new Float32Array(MAX_QUESTION_THREADS * 6);
+  const questionThreadGeo = new THREE.BufferGeometry();
+  const questionThreadPosAttr = new THREE.BufferAttribute(questionThreadPos, 3);
+  const questionThreadColAttr = new THREE.BufferAttribute(questionThreadCol, 3);
+  questionThreadPosAttr.setUsage(THREE.DynamicDrawUsage);
+  questionThreadColAttr.setUsage(THREE.DynamicDrawUsage);
+  questionThreadGeo.setAttribute('position', questionThreadPosAttr);
+  questionThreadGeo.setAttribute('color', questionThreadColAttr);
+  questionThreadGeo.setDrawRange(0, 0);
+  const questionThreadMat = new THREE.LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.52,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    toneMapped: false
+  });
+  const questionThreads = new THREE.LineSegments(questionThreadGeo, questionThreadMat);
+  questionThreads.name = 'standing-question-threads';
+  questionThreads.layers.set(1);
+  questionThreads.frustumCulled = false;
+  questionThreads.renderOrder = 48;
+  scene.add(questionThreads);
+
+  let standingQuestions = [];
+  const questionSpireEntries = [];
+  const questionSpireTargets = new Map();
+  const questionPickMeshes = [];
+  const questionLabels = [];
+  const knownLiveQuestionPairs = new Set();
+  let lastQuestionMatches = { byQuestion: new Map(), byNode: new Map() };
+  let activeQuestionThreadCount = 0;
+
+  function clearQuestionSpires() {
+    for (const entry of questionSpireEntries) {
+      entry.shaftGeo.dispose();
+      entry.coreGeo.dispose();
+      entry.crownMat.dispose();
+      entry.haloMat.dispose();
+      entry.label.material.map.dispose();
+      entry.label.material.dispose();
+      questionSpireGroup.remove(entry.group, entry.label);
+    }
+    questionSpireEntries.length = 0;
+    questionSpireTargets.clear();
+    questionPickMeshes.length = 0;
+    questionLabels.length = 0;
+  }
+
+  function animateQuestionSpires(t, dt) {
+    for (const entry of questionSpireEntries) {
+      if (entry.pulse > 0) {
+        entry.pulse = Math.max(0, entry.pulse - Math.max(0, dt) * 0.55);
+      }
+      const p = entry.pulse;
+      const idle = 1 + 0.045 * Math.sin(t * 1.7 + entry.index * 0.9);
+      const isSelected = selectedKind === 'question' && selectedId === entry.id;
+      const selectBoost = isSelected ? 0.25 : 0;
+      entry.crown.rotation.y = t * 0.28 + entry.index * 0.6;
+      entry.crown.position.y = entry.crownBaseY + Math.sin(t * 1.6 + entry.index) * 0.14;
+      entry.crown.scale.setScalar(1 + p * 0.45 + selectBoost * 0.6);
+      entry.crownMat.emissiveIntensity = 1.15 + p * 2.25 + selectBoost * 1.4;
+      entry.halo.position.y = entry.crown.position.y;
+      entry.halo.scale.setScalar(3.6 * idle * (1 + p * 0.95 + selectBoost));
+      entry.haloMat.opacity = Math.min(0.95, 0.42 + p * 0.48 + selectBoost * 0.6);
+    }
+  }
+
+  function rebuildQuestionThreads({ triggerPulse = true } = {}) {
+    const combined = [];
+    const seen = new Set();
+    for (const raw of latestDeltaSessions) {
+      if (!raw || raw.id === undefined || raw.id === null) continue;
+      const sid = String(raw.id);
+      if (seen.has(sid) || !agentEnabled(raw.agent)) continue;
+      seen.add(sid);
+      combined.push(raw);
+    }
+    for (const node of nodes) {
+      if (!node || node.id === undefined || node.id === null) continue;
+      const sid = String(node.id);
+      if (seen.has(sid) || !agentEnabled(node.agent)) continue;
+      seen.add(sid);
+      combined.push(node);
+    }
+
+    lastQuestionMatches = questionMatcher.match(standingQuestions, combined, questionClusterMap);
+
+    const activeLivePairs = new Set();
+    const deltaMap = new Map();
+    for (const item of latestDeltaSessions) {
+      if (item && item.id !== undefined && item.id !== null) deltaMap.set(String(item.id), item);
+    }
+
+    let seg = 0;
+    const focusQ = selectedKind === 'question' ? selectedId : null;
+    const cLiveStart = new THREE.Color('#8affc9');
+    const cLiveEnd = new THREE.Color('#fff0a8');
+    const cArcStart = new THREE.Color('#e39c3e');
+    const cArcEnd = new THREE.Color('#ffe49c');
+
+    for (const entry of questionSpireEntries) {
+      const matches = lastQuestionMatches.byQuestion.get(entry.id) || [];
+      const dim = focusQ && focusQ !== entry.id ? 0.22 : 1.0;
+
+      // Track live/delta collisions for crown pulse
+      for (const m of matches) {
+        const deltaRec = deltaMap.get(m.id);
+        const isDelta = Boolean(deltaRec && (deltaRec.live || !memoryField.getNodeTarget(m.id)));
+        if (!isDelta) continue;
+        const pairKey = `${m.id}=>${entry.id}`;
+        activeLivePairs.add(pairKey);
+        if (triggerPulse && !knownLiveQuestionPairs.has(pairKey)) {
+          entry.pulse = 1.0;
+        }
+      }
+
+      const picked = [];
+      let archiveCount = 0;
+      for (const m of matches) {
+        if (m.isLive || deltaMap.has(m.id)) {
+          picked.push(m);
+        } else if (archiveCount < MAX_THREADS_PER_SPIRE) {
+          picked.push(m);
+          archiveCount += 1;
+        }
+      }
+
+      for (const m of picked) {
+        if (seg >= MAX_QUESTION_THREADS) break;
+        const hit = resolveSessionTarget(m.id);
+        if (!hit || !hit.position) continue;
+        const p = hit.position;
+        const qPos = entry.target;
+        const base = seg * 6;
+        questionThreadPos[base] = p.x;
+        questionThreadPos[base + 1] = p.y;
+        questionThreadPos[base + 2] = p.z;
+        questionThreadPos[base + 3] = qPos.x;
+        questionThreadPos[base + 4] = qPos.y;
+        questionThreadPos[base + 5] = qPos.z;
+
+        const isDelta = Boolean(m.isLive || deltaMap.has(m.id));
+        const colA = isDelta ? cLiveStart : cArcStart;
+        const colB = isDelta ? cLiveEnd : cArcEnd;
+        const boost = isDelta ? 1.15 : (focusQ === entry.id ? 1.1 : 0.72 * dim);
+        questionThreadCol[base] = colA.r * boost;
+        questionThreadCol[base + 1] = colA.g * boost;
+        questionThreadCol[base + 2] = colA.b * boost;
+        questionThreadCol[base + 3] = colB.r * boost;
+        questionThreadCol[base + 4] = colB.g * boost;
+        questionThreadCol[base + 5] = colB.b * boost;
+        seg += 1;
+      }
+    }
+
+    knownLiveQuestionPairs.clear();
+    for (const pairKey of activeLivePairs) knownLiveQuestionPairs.add(pairKey);
+
+    activeThreadCountUpdate(seg);
+  }
+
+  function activeThreadCountUpdate(seg) {
+    activeQuestionThreadCount = seg;
+    questionThreadGeo.setDrawRange(0, seg * 2);
+    questionThreadPosAttr.needsUpdate = true;
+    questionThreadColAttr.needsUpdate = true;
+    questionThreads.visible = seg > 0;
+    if (window.atlasStrata) {
+      window.atlasStrata.questionSpires = questionSpireEntries.length;
+      window.atlasStrata.questionThreads = activeQuestionThreadCount;
+    }
+  }
+
+  function buildQuestionSpires(questions) {
+    clearQuestionSpires();
+    standingQuestions = Array.isArray(questions) ? questions.slice(0, 12) : [];
+    const count = standingQuestions.length;
+    if (!count) {
+      rebuildQuestionThreads({ triggerPulse: false });
+      return;
+    }
+
+    const ringRadius = count === 1 ? 0 : Math.min(9.0, 5.2 + count * 0.28);
+    const angle0 = CAM_THETA + 0.25;
+
+    standingQuestions.forEach((q, idx) => {
+      if (!q || !q.id || !q.question) return;
+      const qid = String(q.id);
+      const angle = angle0 + (idx / Math.max(1, count)) * Math.PI * 2;
+      const x = count === 1 ? 0 : Math.sin(angle) * ringRadius;
+      const z = count === 1 ? 0 : Math.cos(angle) * ringRadius;
+      const h = 20.5 + (idx % 3) * 1.8;
+      const yBot = FLOOR_Y;
+      const crownBaseY = yBot + h + 0.95;
+      const target = new THREE.Vector3(x, crownBaseY, z);
+
+      const group = new THREE.Group();
+      group.position.set(x, 0, z);
+
+      const baseRing = new THREE.Mesh(questionBaseGeo, questionBaseMat);
+      baseRing.position.y = yBot + 0.14;
+
+      const shaftGeo = new THREE.CylinderGeometry(0.26, 0.64, h, 8);
+      const shaft = new THREE.Mesh(shaftGeo, questionShaftMat);
+      shaft.position.y = yBot + h / 2;
+
+      const coreGeo = new THREE.CylinderGeometry(0.07, 0.16, h * 0.94, 8);
+      const core = new THREE.Mesh(coreGeo, questionCoreMat);
+      core.position.y = yBot + h * 0.48;
+
+      const crownMat = new THREE.MeshStandardMaterial({
+        color: '#fff4d6',
+        emissive: '#ffcf6e',
+        emissiveIntensity: 1.15,
+        roughness: 0.18,
+        metalness: 0.2,
+        toneMapped: false
+      });
+      const crown = new THREE.Mesh(questionCrownGeo, crownMat);
+      crown.position.y = crownBaseY;
+
+      const haloMat = new THREE.SpriteMaterial({
+        map: questionHaloTex,
+        color: new THREE.Color('#ffe299'),
+        transparent: true,
+        opacity: 0.42,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false
+      });
+      const halo = new THREE.Sprite(haloMat);
+      halo.position.set(0, crownBaseY, 0);
+      halo.scale.set(3.6, 3.6, 1);
+      halo.layers.set(1);
+
+      group.add(baseRing, shaft, core, crown, halo);
+      questionSpireGroup.add(group);
+
+      const label = textSprite(String(q.question), '#fff0c8', 0.68, 600);
+      label.position.set(x, crownBaseY + 1.85, z);
+      label.visible = false;
+      scene.add(label);
+
+      const userData = {
+        kind: 'question',
+        question: q,
+        target,
+        height: h + 1.8
+      };
+      group.userData = userData;
+      shaft.userData = crown.userData = userData;
+      questionPickMeshes.push(shaft, crown);
+
+      const entry = {
+        id: qid,
+        index: idx,
+        question: q,
+        group,
+        shaft,
+        shaftGeo,
+        coreGeo,
+        crown,
+        crownMat,
+        crownBaseY,
+        halo,
+        haloMat,
+        label,
+        target,
+        height: h + 1.8,
+        pulse: 0,
+        userData
+      };
+      questionSpireEntries.push(entry);
+      questionSpireTargets.set(qid, entry);
+      questionLabels.push({ sprite: label, target, key: qid });
+    });
+
+    rebuildQuestionThreads({ triggerPulse: true });
+    updateClusterLabels();
+  }
+
   // ---- agent spheres, threaded to this week's work -----------------------
   const agentCentroid = {};
   nodes.forEach((n, i) => {
@@ -1211,7 +1663,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     agentVisuals.set(agent, [shell, coreBall, halo, lab]);
     let added = 0;
     nodes.forEach((n, i) => {
-      if (n.agent !== agent || added >= 70 || bandIndex(n.start) !== 0) return;
+      if (n.agent !== agent || added >= 70 || bandIndex(n.start) !== 0 || memoryField.isSediment(n.id)) return;
       threadPts.push(ax, ay, az, pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
       added += 1;
     });
@@ -1341,10 +1793,30 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   composer.addPass(bloom);
   composer.addPass(new OutputPass());
 
+  // ---- Alexander Living Trails: Minted Synthesis Marbles & Thought Trails ---
+  const synthesisGroup = new THREE.Group();
+  synthesisGroup.name = 'minted-synthesis-marbles';
+  synthesisGroup.layers.set(1);
+  scene.add(synthesisGroup);
+  const thoughtTrailGroup = new THREE.Group();
+  thoughtTrailGroup.name = 'walkable-thought-trails';
+  thoughtTrailGroup.layers.set(1);
+  scene.add(thoughtTrailGroup);
+  const synthCrystalGeo = new THREE.OctahedronGeometry(0.92, 1);
+  const synthCoreGeo = new THREE.SphereGeometry(0.42, 12, 10);
+  const synthHaloGeo = new THREE.TorusGeometry(1.38, 0.055, 8, 40);
+  const synthesisEntries = [];
+  const synthesisTargets = new Map();
+  const synthesisPickMeshes = [];
+  const synthesisLabels = [];
+  let synthesesList = [];
+
   // ---- picking ------------------------------------------------------------
   // Selection flows through the onSelect callback; the unified studio renders
   // all panel chrome. No standalone Strata HUD remains (strata.html redirects).
   let hoveredClusterKey = null;
+  let hoveredQuestionId = null;
+  let hoveredSynthesisId = null;
   let hoveredObjectKey = null;
   let selectedClusterKey = null;
   let selectedId = null;
@@ -1356,14 +1828,27 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     return clusterLabels.some((entry) => entry.key === alt) ? alt : key;
   }
   function updateClusterLabels() {
+    // Rams Attention LOD: Survey distance keeps cluster text walls hidden
+    // unless hovered or selected; Mid ("Step inside") reveals nearby labels.
+    const surveyFar = perspectiveMode === 'survey' && camera.position.y > SURFACE_Y + 12 && camera.position.length() > 58;
     for (const entry of clusterLabels) {
-      const near = camera.position.distanceTo(entry.target) < 42;
+      const near = !surveyFar && camera.position.distanceTo(entry.target) < 40;
       entry.sprite.visible = near || entry.key === hoveredClusterKey || entry.key === selectedClusterKey;
+    }
+    const selectedQuestion = selectedKind === 'question' ? selectedId : null;
+    for (const entry of questionLabels) {
+      const near = !surveyFar && camera.position.distanceTo(entry.target) < 34;
+      entry.sprite.visible = near || entry.key === hoveredQuestionId || entry.key === selectedQuestion;
+    }
+    const selectedSynth = selectedKind === 'synthesis' ? selectedId : null;
+    for (const entry of synthesisLabels) {
+      const near = !surveyFar && camera.position.distanceTo(entry.target) < 36;
+      entry.sprite.visible = near || entry.key === hoveredSynthesisId || entry.key === selectedSynth;
     }
   }
   updateClusterLabels();
 
-  function applyFocusSelection(kind, id, position) {
+  function applyFocusSelection(kind, id, position, matchedIds = null) {
     if (id === null || id === undefined) {
       selectedId = null;
       selectedKind = null;
@@ -1380,7 +1865,8 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       id: selectedId,
       kind,
       clusterId: kind === 'cluster' ? selectedId : null,
-      position: pos
+      position: pos,
+      ids: Array.isArray(matchedIds) ? matchedIds : null
     });
     if (kind === 'session' && memoryField.getNodeTarget(selectedId)) {
       memoryField.setFocused(selectedId);
@@ -1393,6 +1879,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     selectedClusterKey = resolveClusterLabelKey(d.cluster.id);
     const target = d.target || (lookupClusterTarget(d.cluster.id) || {}).target || null;
     applyFocusSelection('cluster', d.cluster.id, target);
+    rebuildQuestionThreads({ triggerPulse: false });
     updateClusterLabels();
     if (onSelect) {
       onSelect({
@@ -1403,18 +1890,60 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     }
   }
 
+  function showQuestionInfo(d) {
+    const q = d && d.question ? d.question : d;
+    if (!q || !q.id) return;
+    const qid = String(q.id);
+    selectedClusterKey = null;
+    const entry = questionSpireTargets.get(qid);
+    const matches = lastQuestionMatches.byQuestion.get(qid) || [];
+    const matchedIds = matches.map((m) => m.id);
+    applyFocusSelection('question', qid, entry ? entry.target : d.target, matchedIds);
+    rebuildQuestionThreads({ triggerPulse: false });
+    updateClusterLabels();
+    if (onSelect) {
+      onSelect({
+        kind: 'question',
+        id: qid,
+        label: String(q.question || qid)
+      });
+    }
+  }
+
   function showSessionInfo(n) {
     selectedClusterKey = n && n.cluster_id !== undefined && n.cluster_id !== null
       ? resolveClusterLabelKey(n.cluster_id)
       : null;
     const target = resolveSessionTarget(n.id);
     applyFocusSelection('session', n.id, target ? target.position : null);
+    rebuildQuestionThreads({ triggerPulse: false });
     updateClusterLabels();
     if (onSelect) {
       onSelect({
         kind: 'session',
         id: String(n.id),
         label: String(n.title || n.id)
+      });
+    }
+  }
+
+  function showSynthesisInfo(d) {
+    const s = d && d.synthesis ? d.synthesis : d;
+    if (!s || !s.id) return;
+    const sid = String(s.id);
+    selectedClusterKey = null;
+    const entry = synthesisTargets.get(sid);
+    const parentIds = Array.isArray(s.parent_session_ids) ? s.parent_session_ids.map(String) : [];
+    applyFocusSelection('synthesis', sid, entry ? entry.target : d.target, parentIds);
+    rebuildQuestionThreads({ triggerPulse: false });
+    updateClusterLabels();
+    if (onSelect) {
+      onSelect({
+        kind: 'synthesis',
+        id: sid,
+        filename: String(s.filename || ''),
+        label: String(s.title || sid),
+        synthesis: s
       });
     }
   }
@@ -1440,6 +1969,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
 
   const ray = new THREE.Raycaster();
   const ptr = new THREE.Vector2();
+  let latestDeltaSessions = [];
   const liveOrbGroup = new THREE.Group();
   liveOrbGroup.name = 'live-river-orbs';
   scene.add(liveOrbGroup);
@@ -1469,6 +1999,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   function updateLiveOrbs(deltaSessions) {
     clearLiveOrbs();
     const list = Array.isArray(deltaSessions) ? deltaSessions : [];
+    latestDeltaSessions = list;
     for (const raw of list) {
       if (!raw || raw.id === undefined || raw.id === null) continue;
       const sid = String(raw.id);
@@ -1547,6 +2078,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     }
     memoryField.setLiveSessions(list);
     applyAgentFilter();
+    rebuildQuestionThreads({ triggerPulse: true });
     if (staticMode && engineActive) drawOnce();
   }
 
@@ -1572,6 +2104,287 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
         && agentEnabled(hit.object.userData.session.agent)
     ) || null;
   }
+  function clearSyntheses() {
+    for (const entry of synthesisEntries) {
+      entry.group.traverse((child) => {
+        if (child.material) child.material.dispose();
+      });
+      synthesisGroup.remove(entry.group);
+      entry.label.material.map.dispose();
+      entry.label.material.dispose();
+      scene.remove(entry.label);
+      for (const trail of entry.trails) {
+        trail.line.geometry.dispose();
+        trail.line.material.dispose();
+        thoughtTrailGroup.remove(trail.line);
+      }
+    }
+    synthesisEntries.length = 0;
+    synthesisTargets.clear();
+    synthesisPickMeshes.length = 0;
+    synthesisLabels.length = 0;
+  }
+
+  function buildSyntheses(items) {
+    clearSyntheses();
+    synthesesList = Array.isArray(items) ? items : [];
+    const allParentIds = new Set();
+
+    synthesesList.forEach((s, idx) => {
+      if (!s || !s.id) return;
+      const sid = String(s.id);
+      const parentIds = Array.isArray(s.parent_session_ids)
+        ? s.parent_session_ids.map(String).filter(Boolean)
+        : [];
+      for (const pid of parentIds) allParentIds.add(pid);
+
+      const resolvedParents = [];
+      for (const pid of parentIds) {
+        const target = resolveSessionTarget(pid);
+        if (target && target.position) {
+          resolvedParents.push({ id: pid, position: target.position, node: target.node || {} });
+        }
+      }
+
+      let x = 0;
+      let y = SURFACE_Y - 1.2;
+      let z = 0;
+      if (resolvedParents.length) {
+        let sx = 0;
+        let sy = 0;
+        let sz = 0;
+        for (const p of resolvedParents) {
+          sx += p.position.x;
+          sy += p.position.y;
+          sz += p.position.z;
+        }
+        const n = resolvedParents.length;
+        const jx = (hash01(sid, 31) - 0.5) * 2.2;
+        const jz = (hash01(sid, 37) - 0.5) * 2.2;
+        x = sx / n + jx;
+        z = sz / n + jz;
+        y = THREE.MathUtils.clamp(sy / n + 2.8, FLOOR_Y + 2.8, SURFACE_Y + 2.2);
+      } else {
+        const ang = CAM_THETA + 0.5 + idx * 0.7;
+        x = Math.sin(ang) * 14;
+        z = Math.cos(ang) * 14;
+        y = SURFACE_Y - 1.5 - (idx % 3) * 1.4;
+      }
+      const rad = Math.hypot(x, z);
+      const maxR = R - 4.2;
+      if (rad > maxR) {
+        x *= maxR / rad;
+        z *= maxR / rad;
+      }
+      const posVec = new THREE.Vector3(x, y, z);
+
+      const group = new THREE.Group();
+      group.position.copy(posVec);
+      group.layers.set(1);
+
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color('#fff7db').multiplyScalar(1.35),
+        toneMapped: false
+      });
+      const core = new THREE.Mesh(synthCoreGeo, coreMat);
+      core.layers.set(1);
+
+      const crystalMat = new THREE.MeshStandardMaterial({
+        color: '#8cf0ff',
+        emissive: '#ffd56b',
+        emissiveIntensity: 0.95,
+        roughness: 0.12,
+        metalness: 0.25,
+        transparent: true,
+        opacity: 0.84,
+        toneMapped: false
+      });
+      const crystal = new THREE.Mesh(synthCrystalGeo, crystalMat);
+      crystal.layers.set(1);
+
+      const haloMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color('#ffd66b').multiplyScalar(1.1),
+        transparent: true,
+        opacity: 0.58,
+        toneMapped: false
+      });
+      const halo = new THREE.Mesh(synthHaloGeo, haloMat);
+      halo.rotation.x = Math.PI / 2.6;
+      halo.layers.set(1);
+
+      const glowMat = new THREE.SpriteMaterial({
+        map: questionHaloTex,
+        color: new THREE.Color('#a4f4ff'),
+        transparent: true,
+        opacity: 0.50,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false
+      });
+      const glowSprite = new THREE.Sprite(glowMat);
+      glowSprite.scale.set(4.0, 4.0, 1);
+      glowSprite.layers.set(1);
+
+      const userData = {
+        kind: 'synthesis',
+        synthesis: s,
+        target: posVec,
+        parentIds
+      };
+      group.userData = userData;
+      crystal.userData = userData;
+
+      group.add(core, crystal, halo, glowSprite);
+      synthesisGroup.add(group);
+      synthesisPickMeshes.push(crystal);
+
+      const label = textSprite(`✦ ${s.title || sid}`, '#d8f9ff', 0.66, 600);
+      label.position.set(x, y + 1.85, z);
+      label.visible = false;
+      scene.add(label);
+
+      const trails = [];
+      const synthEndCol = new THREE.Color('#9ef4ff');
+      const synthGoldCol = new THREE.Color('#ffd66b');
+      for (const p of resolvedParents) {
+        const mid = p.position.clone().lerp(posVec, 0.5);
+        mid.y += Math.min(8.5, 2.2 + p.position.distanceTo(posVec) * 0.16);
+        const curve = new THREE.QuadraticBezierCurve3(p.position.clone(), mid, posVec.clone());
+        const pts = curve.getPoints(28);
+        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+        const parentAgent = String((p.node && p.node.agent) || 'hermes');
+        const startCol = new THREE.Color(AGENT_HEX[parentAgent] || '#ffd66b').lerp(synthGoldCol, 0.35);
+        const colors = new Float32Array(pts.length * 3);
+        const tmpCol = new THREE.Color();
+        for (let kIdx = 0; kIdx < pts.length; kIdx += 1) {
+          const tFrac = kIdx / Math.max(1, pts.length - 1);
+          tmpCol.lerpColors(startCol, synthEndCol, tFrac).multiplyScalar(1.25);
+          colors[kIdx * 3] = tmpCol.r;
+          colors[kIdx * 3 + 1] = tmpCol.g;
+          colors[kIdx * 3 + 2] = tmpCol.b;
+        }
+        geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        const mat = new THREE.LineBasicMaterial({
+          vertexColors: true,
+          transparent: true,
+          opacity: 0.44,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          toneMapped: false
+        });
+        const line = new THREE.Line(geo, mat);
+        line.layers.set(1);
+        line.frustumCulled = false;
+        line.renderOrder = 52;
+        thoughtTrailGroup.add(line);
+        trails.push({ line, mat, parentId: p.id, parentAgent });
+      }
+
+      const entry = {
+        id: sid,
+        index: idx,
+        synthesis: s,
+        parentIds,
+        target: posVec,
+        baseY: y,
+        group,
+        crystal,
+        crystalMat,
+        halo,
+        haloMat,
+        glowSprite,
+        glowMat,
+        label,
+        trails
+      };
+      synthesisEntries.push(entry);
+      synthesisTargets.set(sid, entry);
+      synthesisLabels.push({ sprite: label, target: posVec, key: sid });
+    });
+
+    memoryField.setSynthesizedParentIds([...allParentIds]);
+    if (window.atlasStrata) {
+      window.atlasStrata.syntheses = synthesisEntries.length;
+    }
+    updateSynthesisTrailVisibility();
+    updateClusterLabels();
+  }
+
+  function updateSynthesisTrailVisibility() {
+    const selectedSynth = selectedKind === 'synthesis' ? selectedId : null;
+    const selectedSession = selectedKind === 'session' ? selectedId : null;
+    for (const entry of synthesisEntries) {
+      const hasVisibleParent = entry.trails.length === 0
+        || entry.trails.some((tr) => agentEnabled(tr.parentAgent));
+      entry.group.visible = hasVisibleParent;
+      const isFocusedSynth = selectedSynth === entry.id || hoveredSynthesisId === entry.id;
+      const touchesSelectedSession = Boolean(selectedSession && entry.parentIds.includes(selectedSession));
+      const anyFocus = Boolean(selectedSynth || hoveredSynthesisId);
+      for (const tr of entry.trails) {
+        const visible = agentEnabled(tr.parentAgent);
+        tr.line.visible = visible;
+        if (!visible) continue;
+        if (isFocusedSynth || (touchesSelectedSession && tr.parentId === selectedSession)) {
+          tr.mat.opacity = 0.92;
+        } else if (touchesSelectedSession) {
+          tr.mat.opacity = 0.68;
+        } else if (anyFocus) {
+          tr.mat.opacity = 0.16;
+        } else {
+          tr.mat.opacity = 0.44;
+        }
+      }
+    }
+  }
+
+  function animateSyntheses(t) {
+    for (const entry of synthesisEntries) {
+      if (!entry.group.visible) continue;
+      const isActive = (selectedKind === 'synthesis' && selectedId === entry.id) || hoveredSynthesisId === entry.id;
+      const bob = Math.sin(t * 1.3 + entry.index * 1.7) * 0.15;
+      entry.group.position.y = entry.baseY + bob;
+      entry.crystal.rotation.y = t * 0.55 + entry.index;
+      entry.crystal.rotation.z = Math.sin(t * 0.7 + entry.index) * 0.12;
+      entry.halo.rotation.z = -t * 0.4 + entry.index;
+      const boost = isActive ? 1.3 : 1.0;
+      entry.crystal.scale.setScalar(boost);
+      entry.halo.scale.setScalar(boost * (1 + 0.05 * Math.sin(t * 1.8 + entry.index)));
+      entry.crystalMat.emissiveIntensity = isActive ? 1.55 : 0.95;
+      entry.glowMat.opacity = isActive ? 0.78 : 0.48;
+    }
+  }
+
+  function syncCollisionHighlight() {
+    const pts = [];
+    for (const sid of collisionIds) {
+      const target = resolveSessionTarget(sid);
+      if (target && target.position && (!target.node || agentEnabled(target.node.agent))) {
+        pts.push(target.position);
+      }
+    }
+    collisionHighlight.update(pts);
+  }
+
+  function pickBestHit(clientX, clientY) {
+    ptr.set((clientX / innerWidth) * 2 - 1, -(clientY / innerHeight) * 2 + 1);
+    ray.setFromCamera(ptr, camera);
+    const synHit = synthesisPickMeshes.length ? ray.intersectObjects(synthesisPickMeshes, false)[0] : null;
+    const lHit = firstEnabledLiveHit();
+    const qHit = questionPickMeshes.length ? ray.intersectObjects(questionPickMeshes, false)[0] : null;
+    const sHit = ray.intersectObjects(spireMeshes, false)[0];
+    const eHit = firstEnabledOrbHit();
+    const candidates = [];
+    if (synHit && synHit.object && synHit.object.parent && synHit.object.parent.visible) {
+      candidates.push({ kind: 'synthesis', hit: synHit });
+    }
+    if (lHit) candidates.push({ kind: 'live', hit: lHit });
+    if (qHit) candidates.push({ kind: 'question', hit: qHit });
+    if (sHit) candidates.push({ kind: 'spire', hit: sHit });
+    if (eHit) candidates.push({ kind: 'ember', hit: eHit });
+    candidates.sort((a, b) => a.hit.distance - b.hit.distance);
+    return candidates[0] || null;
+  }
+
   let down = null;
   let lastHoverPickTime = 0;
   let lastHoverPickX = -1e9;
@@ -1586,23 +2399,21 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     lastHoverPickTime = nowMs;
     lastHoverPickX = e.clientX;
     lastHoverPickY = e.clientY;
-    ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
-    ray.setFromCamera(ptr, camera);
-    const lHit = firstEnabledLiveHit();
-    const sHit = ray.intersectObjects(spireMeshes, false)[0];
-    const eHit = firstEnabledOrbHit();
-    const candidates = [];
-    if (lHit) candidates.push({ kind: 'live', hit: lHit });
-    if (sHit) candidates.push({ kind: 'spire', hit: sHit });
-    if (eHit) candidates.push({ kind: 'ember', hit: eHit });
-    candidates.sort((a, b) => a.hit.distance - b.hit.distance);
-    const best = candidates[0] || null;
+    const best = pickBestHit(e.clientX, e.clientY);
     const key = best && best.kind === 'spire' && best.hit.object.userData && best.hit.object.userData.cluster
       ? String(best.hit.object.userData.cluster.id)
       : null;
+    const qKey = best && best.kind === 'question' && best.hit.object.userData && best.hit.object.userData.question
+      ? String(best.hit.object.userData.question.id)
+      : null;
+    const synKey = best && best.kind === 'synthesis' && best.hit.object.userData && best.hit.object.userData.synthesis
+      ? String(best.hit.object.userData.synthesis.id)
+      : null;
     let pickKey = null;
     if (best) {
-      if (best.kind === 'spire') pickKey = `spire:${String(best.hit.object.userData.cluster.id)}`;
+      if (best.kind === 'synthesis') pickKey = `synthesis:${synKey}`;
+      else if (best.kind === 'question') pickKey = `question:${qKey}`;
+      else if (best.kind === 'spire') pickKey = `spire:${String(best.hit.object.userData.cluster.id)}`;
       else if (best.kind === 'live') pickKey = `live:${String(best.hit.object.userData.session.id)}`;
       else pickKey = `ember:${String(best.hit.nodeId)}`;
     }
@@ -1615,53 +2426,54 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       hoverFloorTarget = 0;
     }
     memoryField.setHovered(best && best.kind === 'ember' ? best.hit.nodeId : null);
-    if (key !== hoveredClusterKey) {
+    if (key !== hoveredClusterKey || qKey !== hoveredQuestionId || synKey !== hoveredSynthesisId) {
       hoveredClusterKey = key;
+      hoveredQuestionId = qKey;
+      hoveredSynthesisId = synKey;
+      updateSynthesisTrailVisibility();
       updateClusterLabels();
     }
     if (staticMode && engineActive && pickChanged) drawOnce();
   });
   renderer.domElement.addEventListener('pointerleave', () => {
     hoveredClusterKey = null;
+    hoveredQuestionId = null;
+    hoveredSynthesisId = null;
     hoveredObjectKey = null;
     hoverFloorTarget = 0;
     memoryField.setHovered(null);
+    updateSynthesisTrailVisibility();
     updateClusterLabels();
     if (staticMode && engineActive) drawOnce();
   });
   renderer.domElement.addEventListener('pointerup', (e) => {
     if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
     down = null;
-    ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
-    ray.setFromCamera(ptr, camera);
-    const lHit = firstEnabledLiveHit();
-    const sHit = ray.intersectObjects(spireMeshes, false)[0];
-    const eHit = firstEnabledOrbHit();
-    const candidates = [];
-    if (lHit) candidates.push({ kind: 'live', hit: lHit });
-    if (sHit) candidates.push({ kind: 'spire', hit: sHit });
-    if (eHit) candidates.push({ kind: 'ember', hit: eHit });
-    candidates.sort((a, b) => a.hit.distance - b.hit.distance);
-    const best = candidates[0];
+    const best = pickBestHit(e.clientX, e.clientY);
     if (!best) return;
-    if (best.kind === 'live') {
+    if (e.shiftKey && onCollisionToggle && (best.kind === 'ember' || best.kind === 'live')) {
+      const node = best.kind === 'live' ? best.hit.object.userData.session : best.hit.node;
+      onCollisionToggle(node);
+      return;
+    }
+    if (best.kind === 'synthesis') {
+      showSynthesisInfo(best.hit.object.userData);
+    } else if (best.kind === 'live') {
       showSessionInfo(best.hit.object.userData.session);
+    } else if (best.kind === 'question') {
+      showQuestionInfo(best.hit.object.userData);
     } else if (best.kind === 'spire') {
       showClusterInfo(best.hit.object.userData);
     } else {
       showSessionInfo(best.hit.node);
     }
+    updateSynthesisTrailVisibility();
   });
 
   // double-click fly-to (google earth): zoom cinematically to what you clicked
   renderer.domElement.addEventListener('dblclick', (e) => {
-    ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
-    ray.setFromCamera(ptr, camera);
-    const lHit = firstEnabledLiveHit();
-    const sHit = ray.intersectObjects(spireMeshes, false)[0];
-    const eHit = firstEnabledOrbHit();
-    const candidates = [lHit, sHit, eHit].filter(Boolean).sort((a, b) => a.distance - b.distance);
-    const target = candidates[0] ? candidates[0].point.clone() : null;
+    const best = pickBestHit(e.clientX, e.clientY);
+    const target = best ? best.hit.point.clone() : null;
     if (target) {
       // pull camera to ~10 units from the target along current view direction
       target.y = Math.max(target.y, FLOOR_CLEARANCE);
@@ -1686,7 +2498,7 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
   };
   addEventListener('resize', handleResize);
 
-  window.atlasStrata = { bands: BANDS.map((b) => ({ label: b.label, count: b.count, h: b.h })), scars: scars.length, spires: spireMeshes.length / 2, total: nodes.length, live: 0 };
+  window.atlasStrata = { bands: BANDS.map((b) => ({ label: b.label, count: b.count, h: b.h })), scars: scars.length, spires: spireMeshes.length / 2, questionSpires: 0, questionThreads: 0, syntheses: 0, sediment: memoryField.sedimentCount, total: nodes.length, live: 0 };
   // test/capture hook: position the camera and look at a target.
   window.__strataCam = camera;
   window.__strataLook = (px, py, pz, tx, ty, tz) => {
@@ -1696,10 +2508,41 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     shaderTime.value = 3.0;
     memoryField.update(3.0, 0.5, camera);
     updateHoverFloor(0.5);
+    updateAwayFloor(0.5, 3.0);
+    animateQuestionSpires(3.0, 0.05);
+    animateSyntheses(3.0);
     updateClusterLabels();
     composer.render();
     return true;
   };
+  function syncAwayFloorPoints() {
+    const awayUniforms = floor.material.uniforms.uAwayPoints.value;
+    let slot = 0;
+    for (const id of awayFocusIds) {
+      if (slot >= AWAY_HALO_MAX) break;
+      const target = resolveSessionTarget(id);
+      if (!target || !target.position || (target.node && !agentEnabled(target.node.agent))) continue;
+      const p = target.position;
+      awayUniforms[slot].set(p.x, p.y, p.z, 1.0);
+      const entry = awayRingEntries[slot];
+      entry.active = true;
+      entry.ring.position.set(p.x, FLOOR_Y + 0.06, p.z);
+      entry.linePos[0] = p.x;
+      entry.linePos[1] = FLOOR_Y + 0.08;
+      entry.linePos[2] = p.z;
+      entry.linePos[3] = p.x;
+      entry.linePos[4] = p.y;
+      entry.linePos[5] = p.z;
+      entry.lineGeo.attributes.position.needsUpdate = true;
+      slot += 1;
+    }
+    for (let i = slot; i < AWAY_HALO_MAX; i += 1) {
+      awayUniforms[i].set(0, 0, 0, 0);
+      awayRingEntries[i].active = false;
+    }
+    awayFloorTarget = slot > 0 ? 1 : 0;
+  }
+
   // ---- agent filter -------------------------------------------------------
   // Hides disabled-agent orbs by zero-scaling their instance matrices, and
   // hides the floating agent shell/label visuals. Raycast hits are screened
@@ -1724,6 +2567,10 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       if (target && agentEnabled(target.node.agent)) tether.push(target.position);
     }
     sessionHighlight.update(tether);
+    syncCollisionHighlight();
+    syncAwayFloorPoints();
+    rebuildQuestionThreads({ triggerPulse: false });
+    updateSynthesisTrailVisibility();
   }
 
   const clock = new THREE.Clock();
@@ -1737,8 +2584,11 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     shaderTime.value = t;
     memoryField.update(t, dt, camera);
     updateHoverFloor(dt);
+    updateAwayFloor(dt, t);
     updateSparks(t);
     animateLiveOrbs(t);
+    animateQuestionSpires(t, dt);
+    animateSyntheses(t);
     river.material.color.setRGB(0.18 + Math.sin(t * 1.4) * 0.015, 0.09 + Math.sin(t * 1.4) * 0.01, 0.02);
     dustPts.rotation.y = t * 0.01;
     updateClusterLabels();
@@ -1753,6 +2603,9 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
     shaderTime.value = 3.0; // fixed shader phase for deterministic capture
     memoryField.update(3.0, 0.5, camera); // settle swirl/hover/focus for capture
     updateHoverFloor(0.5);
+    updateAwayFloor(0.5, 3.0);
+    animateQuestionSpires(3.0, 0.05);
+    animateSyntheses(3.0);
     controls.update(0.05);
     enforceFloorClearance();
     updateClusterLabels();
@@ -1789,25 +2642,56 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
       if (selection.kind === 'session') {
         const hit = resolveSessionTarget(selection.id);
         applyFocusSelection('session', selection.id, hit ? hit.position : null);
+        rebuildQuestionThreads({ triggerPulse: false });
+        updateSynthesisTrailVisibility();
         if (hit) flyCameraTo(hit.position, 10);
+        return;
+      }
+      if (selection.kind === 'synthesis') {
+        selectedClusterKey = null;
+        const entry = synthesisTargets.get(String(selection.id));
+        const parentIds = entry ? entry.parentIds : (Array.isArray(selection.parentIds) ? selection.parentIds : []);
+        applyFocusSelection('synthesis', selection.id, entry ? entry.target : null, parentIds);
+        rebuildQuestionThreads({ triggerPulse: false });
+        updateSynthesisTrailVisibility();
+        updateClusterLabels();
+        if (entry) flyCameraTo(entry.target, 12);
+        return;
+      }
+      if (selection.kind === 'question') {
+        selectedClusterKey = null;
+        const entry = questionSpireTargets.get(String(selection.id));
+        const matches = lastQuestionMatches.byQuestion.get(String(selection.id)) || [];
+        applyFocusSelection('question', selection.id, entry ? entry.target : null, matches.map((m) => m.id));
+        rebuildQuestionThreads({ triggerPulse: false });
+        updateSynthesisTrailVisibility();
+        updateClusterLabels();
+        if (entry) flyCameraTo(entry.target, 17);
         return;
       }
       selectedClusterKey = resolveClusterLabelKey(selection.id);
       updateClusterLabels();
       const hit = lookupClusterTarget(selection.id);
       applyFocusSelection('cluster', selection.id, hit ? hit.target : null);
+      rebuildQuestionThreads({ triggerPulse: false });
+      updateSynthesisTrailVisibility();
       if (hit) flyCameraTo(hit.target, Math.min(30, Math.max(12, hit.height * 0.35 + 7)));
     }
 
     reset() {
+      perspectiveMode = 'survey';
       selectedClusterKey = null;
       hoveredClusterKey = null;
+      hoveredQuestionId = null;
+      hoveredSynthesisId = null;
       hoveredObjectKey = null;
       hoverFloorTarget = 0;
       hoverFloorActive = 0;
       floor.material.uniforms.uHoverActive.value = 0;
       memoryField.setHovered(null);
       applyFocusSelection(null);
+      rebuildQuestionThreads({ triggerPulse: false });
+      updateSynthesisTrailVisibility();
       controls.setLookAt(
         Math.sin(CAM_THETA) * 92, 62, Math.cos(CAM_THETA) * 92,
         0, 18, 0,
@@ -1872,12 +2756,64 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
 
     setLiveSessions(deltaSessions) {
       updateLiveOrbs(deltaSessions);
+      if (synthesesList.length) buildSyntheses(synthesesList);
+    }
+
+    setCollisionIds(ids) {
+      collisionIds = Array.isArray(ids) ? ids.map(String).filter(Boolean) : [];
+      memoryField.setCollisionIds(collisionIds);
+      syncCollisionHighlight();
+      if (staticMode && engineActive) drawOnce();
+    }
+
+    setSyntheses(syntheses) {
+      buildSyntheses(syntheses);
+      if (staticMode && engineActive) drawOnce();
+    }
+
+    setAwayFocus(ids) {
+      awayFocusIds = Array.isArray(ids) ? ids.map(String).filter(Boolean) : [];
+      memoryField.setAwayIds(awayFocusIds);
+      syncAwayFloorPoints();
+      if (staticMode && engineActive) drawOnce();
+    }
+
+    setFavoriteProblems(questions) {
+      buildQuestionSpires(questions);
+      if (staticMode && engineActive) drawOnce();
+    }
+
+    getQuestionMatches(questionId) {
+      return lastQuestionMatches.byQuestion.get(String(questionId)) || [];
     }
 
     dispose() {
       setActive(false);
       removeEventListener('resize', handleResize);
       clearLiveOrbs();
+      clearQuestionSpires();
+      clearSyntheses();
+      synthCrystalGeo.dispose();
+      synthCoreGeo.dispose();
+      synthHaloGeo.dispose();
+      collisionHighlight.geometry.dispose();
+      collisionHighlight.line.material.dispose();
+      if (collisionHighlight.points.material.map) collisionHighlight.points.material.map.dispose();
+      collisionHighlight.points.material.dispose();
+      questionBaseGeo.dispose();
+      questionCrownGeo.dispose();
+      questionShaftMat.dispose();
+      questionCoreMat.dispose();
+      questionBaseMat.dispose();
+      questionHaloTex.dispose();
+      questionThreadGeo.dispose();
+      questionThreadMat.dispose();
+      awayRingGeo.dispose();
+      for (const entry of awayRingEntries) {
+        entry.ringMat.dispose();
+        entry.lineGeo.dispose();
+        entry.lineMat.dispose();
+      }
       memoryField.dispose();
       liveOrbGeo.dispose();
       liveHaloGeo.dispose();
@@ -1896,11 +2832,18 @@ export async function bootStrata({ graph: providedGraph, container: providedCont
         this.reset();
         return;
       }
+      perspectiveMode = 'inside';
       let anchor = null;
       if (selection) {
         if (selection.kind === 'session') {
           const hit = resolveSessionTarget(selection.id);
           if (hit) anchor = hit.position;
+        } else if (selection.kind === 'synthesis') {
+          const hit = synthesisTargets.get(String(selection.id));
+          if (hit) anchor = hit.target;
+        } else if (selection.kind === 'question') {
+          const hit = questionSpireTargets.get(String(selection.id));
+          if (hit) anchor = hit.target;
         } else {
           const hit = lookupClusterTarget(selection.id);
           if (hit) anchor = hit.target;

@@ -802,8 +802,9 @@ class LensRotator:
                 continue
             block["source_title"] = titles.get(block["source_session_id"], "")
             blocks.append(block)
-        if not 4 <= len(blocks) <= 8:
-            errors.append(f"expected 4–8 valid blocks, got {len(blocks)}")
+        min_blocks = 4 if len(excerpts) >= 4 else max(1, len(excerpts))
+        if not min_blocks <= len(blocks) <= 8:
+            errors.append(f"expected {min_blocks}–8 valid blocks, got {len(blocks)}")
         return blocks[:8], errors
 
     def curate_blocks(self, excerpts: list[dict[str, object]] | dict[str, object]) -> list[dict[str, str]]:
@@ -813,10 +814,12 @@ class LensRotator:
             flat = list(excerpts)
         if not flat:
             raise LensError("cannot curate blocks: transcript slice contains no excerpts")
+        min_blocks = 4 if len(flat) >= 4 else max(1, len(flat))
+        count_hint = f"{min_blocks} to 8" if min_blocks < 8 else "8"
         prompt_input = json.dumps(flat, ensure_ascii=False, indent=2)
         base_prompt = f"""Extract semantic memory blocks from these real local agent-session excerpts.
 
-Return ONLY a JSON array of 4 to 8 objects. Each object MUST have exactly these keys:
+Return ONLY a JSON array of {count_hint} objects. Each object MUST have exactly these keys:
 {{"title","thought","feeling","source_session_id","source_title","quote"}}
 
 Rules:
@@ -886,7 +889,13 @@ EXCERPTS JSON:
                     break
         return len(citations), valid
 
-    def rotate_lens(self, blocks: list[dict[str, object]], persona: dict[str, object], mode: str) -> str:
+    def rotate_lens(
+        self,
+        blocks: list[dict[str, object]],
+        persona: dict[str, object],
+        mode: str,
+        prompt_style: str = "",
+    ) -> str:
         mode_prompts = {
             "breakthrough": (
                 "Write a breakthrough reframe: a non-obvious solution synthesis. Attack the frame itself, "
@@ -907,9 +916,23 @@ EXCERPTS JSON:
         }
         if mode not in mode_prompts:
             raise ValueError("mode must be 'breakthrough', 'story', or 'critique'")
+        normalized_style = str(prompt_style or "").strip().lower()
+        if normalized_style not in ("", "standard", "contradiction_resolution"):
+            raise ValueError("prompt_style must be 'standard' or 'contradiction_resolution'")
         self._validate_input_blocks(blocks)
         name = str(persona.get("name") or persona.get("slug") or "persona")
         mode_instructions = mode_prompts[mode]
+        if normalized_style == "contradiction_resolution":
+            distinct_sources = list(dict.fromkeys(str(block.get("source_session_id") or "") for block in blocks if block.get("source_session_id")))
+            sources_note = ", ".join(distinct_sources[:5]) if distinct_sources else "the cited sessions"
+            mode_instructions = (
+                f"{mode_instructions}\n\n"
+                "COLLISION PROMPT — CONTRADICTION -> RESOLUTION:\n"
+                f"- Collide the distinct source sessions ({sources_note}) as competing theses or realities.\n"
+                "- Surface the sharpest contradiction, friction, or unspoken trade-off between them.\n"
+                "- Propose a concrete resolution, invariant, or third-way mechanism that reconciles both sides "
+                "and grounds each side with exact [cite: source_session_id :: \"quote fragment\"] evidence."
+            )
         persona_body = _clean_text(persona.get("body") or "", 3600)
         blocks_json = json.dumps(blocks, ensure_ascii=False, indent=2)
         base_prompt = f"""You are rotating the expert lens of {name} over source-grounded memory blocks.
@@ -966,6 +989,61 @@ class LibraryShelf:
         slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
         return slug[:70] or "wisdom-artifact"
 
+    @staticmethod
+    def normalize_parent_ids(raw: object) -> list[str]:
+        if not isinstance(raw, (list, tuple)):
+            return []
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in raw:
+            sid = str(item or "").strip()
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            out.append(sid)
+            if len(out) >= 12:
+                break
+        return out
+
+    @staticmethod
+    def _split_frontmatter(text: str) -> tuple[dict[str, object], str]:
+        if not text.startswith("---"):
+            return {}, text
+        end = text.find("\n---", 3)
+        if end < 0:
+            return {}, text
+        raw_meta = text[3:end].strip()
+        body = text[end + 4 :].lstrip("\n")
+        if raw_meta.startswith("{"):
+            try:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict):
+                    return parsed, body
+            except json.JSONDecodeError:
+                pass
+        return _parse_frontmatter(text)
+
+    @staticmethod
+    def _extract_heading_title(body: str, fallback: str) -> str:
+        for line in body.splitlines():
+            if line.startswith("#"):
+                heading = line.lstrip("# ").strip()
+                if heading:
+                    return heading
+        return fallback
+
+    @staticmethod
+    def _extract_summary(body: str, limit: int = 200) -> str:
+        for line in body.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            cleaned = re.sub(r'\[cite:\s*[^\s\]]+\s*::\s*"[^"]*"\s*\]', "", stripped)
+            cleaned = _clean_text(cleaned, limit)
+            if cleaned:
+                return cleaned
+        return ""
+
     def save(self, title: str, content: str, metadata: dict[str, object] | None = None) -> Path:
         if not title.strip():
             raise ValueError("title is required")
@@ -977,6 +1055,8 @@ class LibraryShelf:
         filename = f"{stamp}-{self._slugify(title)}-{digest}.md"
         path = self.root / filename
         meta = dict(metadata or {})
+        if "parent_session_ids" in meta:
+            meta["parent_session_ids"] = self.normalize_parent_ids(meta.get("parent_session_ids"))
         meta.setdefault("title", title)
         meta.setdefault("created_at", datetime.now(timezone.utc).isoformat())
         front = "---\n" + json.dumps(meta, ensure_ascii=False, indent=2) + "\n---\n\n"
@@ -984,6 +1064,25 @@ class LibraryShelf:
         tmp.write_text(front + content.rstrip() + "\n", encoding="utf-8")
         os.replace(tmp, path)
         return path
+
+    def synthesis_record(self, filename: str, text: str, modified: str = "") -> dict[str, object] | None:
+        meta, body = self._split_frontmatter(text)
+        parent_ids = self.normalize_parent_ids(meta.get("parent_session_ids"))
+        if not parent_ids:
+            return None
+        stem = Path(filename).stem
+        title = _clean_text(meta.get("title") or self._extract_heading_title(body, stem), 160) or stem
+        return {
+            "id": f"synthesis:{filename}",
+            "filename": filename,
+            "title": title,
+            "mode": str(meta.get("mode") or "breakthrough"),
+            "persona_slug": str(meta.get("persona_slug") or ""),
+            "prompt_style": str(meta.get("prompt_style") or "standard"),
+            "parent_session_ids": parent_ids,
+            "created_at": str(meta.get("created_at") or modified or ""),
+            "summary": self._extract_summary(body),
+        }
 
     def read_shelf(self, filename: str) -> str:
         """Read one shelf artifact by flat markdown basename, symlink-safe.
@@ -1024,7 +1123,7 @@ class LibraryShelf:
                 raise ValueError("invalid shelf file")
             return handle.read()
 
-    def list_shelves(self) -> list[dict[str, object]]:
+    def _iter_safe_shelves(self) -> list[tuple[os.stat_result, Path, str]]:
         if not self.root.is_dir():
             return []
         entries = []
@@ -1037,7 +1136,7 @@ class LibraryShelf:
                 continue  # skips symlinks (S_ISLNK) and non-regular files
             entries.append((st, path))
         entries.sort(key=lambda item: item[0].st_mtime, reverse=True)
-        items = []
+        loaded: list[tuple[os.stat_result, Path, str]] = []
         for st, path in entries:
             try:
                 # read_shelf goes through dir_fd+O_NOFOLLOW: a path swapped for
@@ -1047,16 +1146,38 @@ class LibraryShelf:
                 text = self.read_shelf(path.name)
             except (OSError, ValueError):
                 continue
-            title = path.stem
-            for line in text.splitlines():
-                if line.startswith("#"):
-                    title = line.lstrip("# ").strip() or title
-                    break
-            items.append({
+            loaded.append((st, path, text))
+        return loaded
+
+    def list_shelves(self) -> list[dict[str, object]]:
+        items = []
+        for st, path, text in self._iter_safe_shelves():
+            meta, body = self._split_frontmatter(text)
+            title = self._extract_heading_title(body, "") or str(meta.get("title") or path.stem)
+            item: dict[str, object] = {
                 "path": str(path),
                 "filename": path.name,
                 "title": title,
                 "bytes": st.st_size,
                 "modified": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
-            })
+            }
+            parent_ids = self.normalize_parent_ids(meta.get("parent_session_ids"))
+            if parent_ids:
+                item["parent_session_ids"] = parent_ids
+            if meta.get("mode"):
+                item["mode"] = str(meta["mode"])
+            if meta.get("persona_slug"):
+                item["persona_slug"] = str(meta["persona_slug"])
+            if meta.get("prompt_style"):
+                item["prompt_style"] = str(meta["prompt_style"])
+            items.append(item)
         return items
+
+    def list_syntheses(self) -> list[dict[str, object]]:
+        syntheses: list[dict[str, object]] = []
+        for st, path, text in self._iter_safe_shelves():
+            modified = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()
+            rec = self.synthesis_record(path.name, text, modified=modified)
+            if rec is not None:
+                syntheses.append(rec)
+        return syntheses

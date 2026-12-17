@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 import wisdom_library
+import extract_local
 from wisdom_library import LensRotator, LibraryShelf, PersonaPool, SessionTranscriptReader
 from wisdom_server import LocalGraphIndex, WisdomServer, WisdomService
 
@@ -998,6 +999,627 @@ class WisdomServerApiTestCase(unittest.TestCase):
         status, body = self._request_status("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertTrue(body.lstrip().startswith("import"))
+
+    def test_api_away_brief_route_and_guards(self) -> None:
+        status, payload = self._request_json("GET", "/api/away-brief")
+        self.assertEqual(status, 200)
+        self.assertIn("gap_hours", payload)
+        self.assertIsInstance(payload.get("threads"), list)
+        self.assertEqual(len(payload["threads"]), 2)
+        required_keys = {
+            "id",
+            "title",
+            "agent",
+            "last_activity_at",
+            "cluster_role",
+            "life_cycle",
+            "gap_hours",
+        }
+        for item in payload["threads"]:
+            self.assertTrue(required_keys.issubset(item.keys()), msg=f"missing keys in {item}")
+
+        status, _ = self._request_status("GET", "/api/away-brief?limit=abc")
+        self.assertEqual(status, 400)
+        status, _ = self._request_status("GET", "/api/away-brief?limit=0")
+        self.assertEqual(status, 400)
+
+        bad_req = urllib.request.Request(
+            self.base_url + "/api/away-brief",
+            headers={"Origin": "https://evil.example"},
+            method="GET",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(bad_req, timeout=5)
+        self.assertEqual(ctx.exception.code, 403)
+        ctx.exception.close()
+
+
+class AwayBriefTestCase(unittest.TestCase):
+    def _serve_graph(self, graph_payload: dict[str, object], now_ts: float):
+        tmp = tempfile.TemporaryDirectory()
+        tmp_root = Path(tmp.name)
+        graph_path = tmp_root / "local-graph.json"
+        graph_path.write_text(json.dumps(graph_payload), encoding="utf-8")
+        persona_root = tmp_root / "personas"
+        persona_root.mkdir()
+        shelf_root = tmp_root / "shelf"
+        service = WisdomService(
+            graph=LocalGraphIndex(graph_path),
+            personas=PersonaPool(roots=[persona_root]),
+            shelf=LibraryShelf(shelf_root),
+            lens=LensRotator(complete_fn=lambda p, m, t: ""),
+            clock=lambda: now_ts,
+        )
+        server = WisdomServer(port=0, service=service, web_root=REPO_ROOT / "web")
+        thread = threading.Thread(target=server.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        return tmp, server, thread
+
+    @staticmethod
+    def _get_json(port: int, path: str) -> tuple[int, dict[str, object]]:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_away_brief_detects_inactivity_gap_and_excludes_routine(self) -> None:
+        base = 1_790_000_000.0
+        now_ts = base + 8.5 * 3600.0
+        graph = {
+            "generated_at": base + 60.0,
+            "clusters": [
+                {"id": "idea:1", "label": "Memory Architecture", "role": "Core Thesis", "start": base - 30 * 86400, "end": base},
+                {"id": "idea:2", "label": "Auth Lockout", "role": "Unresolved Knot", "start": base - 2 * 86400, "end": base - 1800},
+                {"id": "idea:3", "label": "Strata UI", "role": "Active Build", "start": base - 3 * 86400, "end": base - 3600},
+                {"id": "idea:12", "label": "Automated Ops & Routines", "role": "Routine", "start": base - 10 * 86400, "end": now_ts - 60},
+            ],
+            "nodes": [
+                {"id": "hermes:cron-1", "title": "Routine Ping", "agent": "hermes", "source": "cron", "start": now_ts - 120, "end": now_ts - 60, "cluster_id": 12},
+                {"id": "hermes:watchdog-1", "title": "Fleet Health Watchdog", "agent": "hermes", "source": "local", "start": now_ts - 300, "end": now_ts - 240, "cluster_id": 1},
+                {"id": "devin:t1", "title": "Wire away brief endpoint", "agent": "devin", "source": "devin-cli", "start": base - 600, "end": base, "cluster_id": 3},
+                {"id": "claude:t2", "title": "Fix OAuth refresh knot", "agent": "claude", "source": "claude-code", "start": base - 2400, "end": base - 1800, "cluster_id": 2},
+                {"id": "hermes:t3", "title": "Curate morning memory", "agent": "hermes", "source": "local", "start": base - 4000, "end": base - 3600, "cluster_id": 1},
+                {"id": "aside:t4", "title": "Review visual hierarchy", "agent": "aside", "source": "aside", "start": base - 5600, "end": base - 5400, "cluster_id": 3},
+                {"id": "devin:t5", "title": "Older architecture note", "agent": "devin", "source": "devin-cli", "start": base - 8000, "end": base - 7200, "cluster_id": 1},
+            ],
+        }
+        tmp, server, thread = self._serve_graph(graph, now_ts)
+        try:
+            status, payload = self._get_json(server.port, "/api/away-brief")
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["gap_detected"])
+            self.assertTrue(payload["auto_active"])
+            self.assertAlmostEqual(payload["gap_hours"], 8.5, places=2)
+            threads = payload["threads"]
+            self.assertEqual(len(threads), 5)
+            self.assertEqual([t["id"] for t in threads], ["devin:t1", "claude:t2", "hermes:t3", "aside:t4", "devin:t5"])
+            self.assertEqual(threads[0]["cluster_role"], "Active Build")
+            self.assertEqual(threads[1]["cluster_role"], "Unresolved Knot")
+            self.assertEqual(threads[2]["cluster_role"], "Core Thesis")
+            self.assertEqual(threads[2]["life_cycle"], "Peaking")
+            self.assertEqual(threads[1]["life_cycle"], "Emerging")
+
+            status3, payload3 = self._get_json(server.port, "/api/away-brief?limit=3")
+            self.assertEqual(status3, 200)
+            self.assertEqual(len(payload3["threads"]), 3)
+        finally:
+            server.httpd.shutdown()
+            server.close()
+            thread.join(timeout=5)
+            tmp.cleanup()
+
+    def test_away_brief_detects_inter_session_gap_and_active_window_fallback(self) -> None:
+        base = 1_790_000_000.0
+        now_ts = base + 1800.0  # 0.5h since latest session
+        graph_with_gap = {
+            "generated_at": base,
+            "clusters": [
+                {"id": "idea:1", "label": "Build", "role": "Active Build", "start": base - 86400, "end": base},
+            ],
+            "nodes": [
+                {"id": "devin:s1", "title": "Morning resume", "agent": "devin", "source": "local", "start": base - 600, "end": base, "cluster_id": 1},
+                {"id": "claude:s2", "title": "Morning check", "agent": "claude", "source": "local", "start": base - 1200, "end": base - 900, "cluster_id": 1},
+                {"id": "hermes:s3", "title": "Last night wrap", "agent": "hermes", "source": "local", "start": base - 900 - 7.5 * 3600 - 300, "end": base - 900 - 7.5 * 3600, "cluster_id": 1},
+                {"id": "aside:s4", "title": "Last night draft", "agent": "aside", "source": "aside", "start": base - 900 - 8.5 * 3600, "end": base - 900 - 8.0 * 3600, "cluster_id": 1},
+            ],
+        }
+        tmp, server, thread = self._serve_graph(graph_with_gap, now_ts)
+        try:
+            status, payload = self._get_json(server.port, "/api/away-brief")
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["gap_detected"])
+            self.assertAlmostEqual(payload["gap_hours"], 7.5, places=2)
+            self.assertEqual(len(payload["threads"]), 4)
+        finally:
+            server.httpd.shutdown()
+            server.close()
+            thread.join(timeout=5)
+            tmp.cleanup()
+
+        # Fallback: no >6h gap -> gap_detected False, returns latest active window
+        now_active = base + 5400.0  # 1.5h idle
+        graph_active = {
+            "generated_at": base,
+            "clusters": [
+                {"id": "idea:1", "label": "Active", "role": "Active Build", "start": base - 7200, "end": base},
+            ],
+            "nodes": [
+                {"id": "devin:a1", "title": "Session 1", "agent": "devin", "source": "local", "start": base - 300, "end": base, "cluster_id": 1},
+                {"id": "claude:a2", "title": "Session 2", "agent": "claude", "source": "local", "start": base - 1800, "end": base - 1500, "cluster_id": 1},
+                {"id": "hermes:a3", "title": "Session 3", "agent": "hermes", "source": "local", "start": base - 3600, "end": base - 3000, "cluster_id": 1},
+            ],
+        }
+        tmp2, server2, thread2 = self._serve_graph(graph_active, now_active)
+        try:
+            status, payload = self._get_json(server2.port, "/api/away-brief")
+            self.assertEqual(status, 200)
+            self.assertFalse(payload["gap_detected"])
+            self.assertFalse(payload["auto_active"])
+            self.assertAlmostEqual(payload["gap_hours"], 1.5, places=2)
+            self.assertEqual(len(payload["threads"]), 3)
+        finally:
+            server2.httpd.shutdown()
+            server2.close()
+            thread2.join(timeout=5)
+            tmp2.cleanup()
+
+
+class FavoriteProblemsTestCase(unittest.TestCase):
+    def _serve_favorite_problems(self, now_ts: float = 1_790_000_000.0):
+        tmp = tempfile.TemporaryDirectory()
+        tmp_root = Path(tmp.name)
+        graph_path = tmp_root / "local-graph.json"
+        graph_path.write_text(json.dumps({"generated_at": now_ts, "clusters": [], "nodes": []}), encoding="utf-8")
+        persona_root = tmp_root / "personas"
+        persona_root.mkdir()
+        shelf_root = tmp_root / "shelf"
+        fp_path = tmp_root / "favorite-problems.json"
+        service = WisdomService(
+            graph=LocalGraphIndex(graph_path),
+            personas=PersonaPool(roots=[persona_root]),
+            shelf=LibraryShelf(shelf_root),
+            lens=LensRotator(complete_fn=lambda p, m, t: ""),
+            favorite_problems_path=fp_path,
+            clock=lambda: now_ts,
+        )
+        server = WisdomServer(port=0, service=service, web_root=REPO_ROOT / "web")
+        thread = threading.Thread(target=server.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        return tmp, tmp_root, fp_path, server, thread
+
+    @staticmethod
+    def _req(port: int, method: str, path: str, body: dict[str, object] | None = None, headers: dict[str, str] | None = None):
+        raw = None if body is None else json.dumps(body).encode("utf-8")
+        req_headers = dict(headers or {})
+        if body is not None and "Content-Type" not in req_headers:
+            req_headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=raw, headers=req_headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_favorite_problems_get_post_add_update_delete_and_empty(self) -> None:
+        tmp, tmp_root, fp_path, server, thread = self._serve_favorite_problems()
+        try:
+            # Seeded defaults when file is absent, without leaking filesystem path.
+            status, initial = self._req(server.port, "GET", "/api/favorite-problems")
+            self.assertEqual(status, 200)
+            self.assertEqual(initial["min_recommended"], 5)
+            self.assertEqual(initial["max_count"], 12)
+            self.assertEqual(len(initial["questions"]), 5)
+            self.assertNotIn(str(tmp_root), json.dumps(initial))
+
+            # Add a 6th Standing Question
+            status, added = self._req(
+                server.port,
+                "POST",
+                "/api/favorite-problems",
+                {"action": "add", "question": "  Why do daemon   restarts drop live state?  "},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(added["ok"])
+            self.assertEqual(added["action"], "add")
+            self.assertEqual(added["question"]["question"], "Why do daemon restarts drop live state?")
+            self.assertEqual(len(added["questions"]), 6)
+            self.assertTrue(fp_path.is_file())
+            new_id = added["question"]["id"]
+
+            # Update that question
+            status, updated = self._req(
+                server.port,
+                "POST",
+                "/api/favorite-problems",
+                {"action": "update", "id": new_id, "question": "How do we make daemon restarts lossless?"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(updated["action"], "update")
+            self.assertEqual(updated["question"]["question"], "How do we make daemon restarts lossless?")
+            self.assertEqual(len(updated["questions"]), 6)
+
+            # Delete all questions down to empty and verify GET stays empty (no re-seed)
+            for item in list(updated["questions"]):
+                status, deleted = self._req(
+                    server.port,
+                    "POST",
+                    "/api/favorite-problems",
+                    {"action": "delete", "id": item["id"]},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(deleted["deleted_id"], item["id"])
+
+            status, empty_state = self._req(server.port, "GET", "/api/favorite-problems")
+            self.assertEqual(status, 200)
+            self.assertEqual(empty_state["questions"], [])
+        finally:
+            server.httpd.shutdown()
+            server.close()
+            thread.join(timeout=5)
+            tmp.cleanup()
+
+    def test_favorite_problems_validation_cap_and_boundary_checks(self) -> None:
+        tmp, _tmp_root, fp_path, server, thread = self._serve_favorite_problems()
+        try:
+            # Browser boundary checks (GET and POST reject non-loopback Origin / Host)
+            status, _ = self._req(
+                server.port,
+                "GET",
+                "/api/favorite-problems",
+                headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(status, 403)
+
+            status, _ = self._req(
+                server.port,
+                "POST",
+                "/api/favorite-problems",
+                {"action": "add", "question": "Blocked origin?"},
+                headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(status, 403)
+
+            status, _ = self._req(
+                server.port,
+                "GET",
+                "/api/favorite-problems",
+                headers={"Host": "evil.example:8814"},
+            )
+            self.assertEqual(status, 403)
+
+            # Content-Type enforcement
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.port}/api/favorite-problems",
+                data=b'{"action":"add","question":"Test"}',
+                headers={"Content-Type": "text/plain"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+
+            # Validation rejections
+            for bad_payload in (
+                {"action": "add", "question": "no"},
+                {"action": "add", "question": "x" * 241},
+                {"action": "add", "question": "How do we cure multi-agent session amnesia?"},
+                {"action": "update", "id": "missing-id", "question": "Valid updated question?"},
+                {"action": "delete", "id": "missing-id"},
+                {"action": "purge"},
+            ):
+                status, err = self._req(server.port, "POST", "/api/favorite-problems", bad_payload)
+                self.assertEqual(status, 400, msg=f"{bad_payload} -> {status} {err}")
+
+            # Enforce max 12 cap (5 seeded + 7 added = 12, 13th rejected)
+            for idx in range(7):
+                status, _ = self._req(
+                    server.port,
+                    "POST",
+                    "/api/favorite-problems",
+                    {"action": "add", "question": f"Standing question number {idx + 6}?"},
+                )
+                self.assertEqual(status, 200)
+            status, cap_err = self._req(
+                server.port,
+                "POST",
+                "/api/favorite-problems",
+                {"action": "add", "question": "Thirteenth standing question?"},
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("12", cap_err["error"])
+            self.assertTrue(fp_path.is_file())
+        finally:
+            server.httpd.shutdown()
+            server.close()
+            thread.join(timeout=5)
+            tmp.cleanup()
+
+
+class ClusterNamerPromptTestCase(unittest.TestCase):
+    def test_tension_prompts_and_no_llm_deterministic_fallback(self) -> None:
+        titles = ["Fix OAuth refresh race", "Token lockout on daemon restart"]
+        thesis_prompt = extract_local.ClusterNamer.build_prompt(titles, "OAuth & Lockout", role="Core Thesis")
+        knot_prompt = extract_local.ClusterNamer.build_prompt(titles, "OAuth & Lockout", role="Unresolved Knot")
+        build_prompt = extract_local.ClusterNamer.build_prompt(titles, "OAuth & Lockout", role="Active Build")
+
+        self.assertIn("open question", thesis_prompt.lower())
+        self.assertIn("open friction question", knot_prompt.lower())
+        self.assertIn("Title Case", build_prompt)
+
+        cleaned_q = extract_local.ClusterNamer._clean_name(
+            "Why do OAuth refreshes still race across daemon restarts?",
+            "OAuth & Lockout",
+            role="Unresolved Knot",
+        )
+        self.assertEqual(cleaned_q, "Why do OAuth refreshes still race across daemon restarts?")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "cluster-name-cache.json"
+            cache_path.write_text(json.dumps({"stale": "Ignored Name"}), encoding="utf-8")
+            namer = extract_local.ClusterNamer(cache_path=cache_path, enabled=False)
+            nodes = [{"title": t, "size": 10, "end": 100.0} for t in titles]
+            self.assertEqual(namer.name_cluster(nodes, "OAuth & Lockout", role="Core Thesis"), "OAuth & Lockout")
+            self.assertEqual(namer.name_cluster(nodes, "OAuth & Lockout", role="Unresolved Knot"), "OAuth & Lockout")
+
+
+class Phase3CollisionAndSynthesisTestCase(unittest.TestCase):
+    def _serve_collision_fixture(self):
+        tmp = tempfile.TemporaryDirectory()
+        tmp_root = Path(tmp.name)
+        graph_path = tmp_root / "local-graph.json"
+        graph_path.write_text(
+            json.dumps(
+                {
+                    "generated_at": 1_790_000_000.0,
+                    "clusters": [
+                        {"id": "idea:7", "label": "Memory Boundaries", "role": "Core Thesis", "count": 2},
+                        {"id": "idea:9", "label": "Delegation Lanes", "role": "Active Build", "count": 1},
+                        {"id": "idea:11", "label": "Auth Knot", "role": "Unresolved Knot", "count": 1},
+                    ],
+                    "nodes": [
+                        {
+                            "id": "hermes:fixture-alpha",
+                            "title": "Fixture alpha memory graph",
+                            "project": "fixture",
+                            "agent": "hermes",
+                            "start": 1_788_000_000.0,
+                            "end": 1_788_001_000.0,
+                            "size": 45,
+                            "cluster_id": 7,
+                        },
+                        {
+                            "id": "devin:fixture-gamma",
+                            "title": "Unrelated cluster sibling",
+                            "project": "fixture",
+                            "agent": "devin",
+                            "start": 1_788_002_000.0,
+                            "end": 1_788_003_000.0,
+                            "size": 30,
+                            "cluster_id": 7,
+                        },
+                        {
+                            "id": "claude:fixture-beta",
+                            "title": "Fixture beta delegation lane",
+                            "project": "fixture",
+                            "agent": "claude",
+                            "start": 1_789_500_000.0,
+                            "end": 1_789_501_000.0,
+                            "size": 60,
+                            "cluster_id": 9,
+                        },
+                        {
+                            "id": "hermes:fixture-delta",
+                            "title": "Auth refresh race knot",
+                            "project": "fixture",
+                            "agent": "hermes",
+                            "start": 1_789_900_000.0,
+                            "end": 1_789_901_000.0,
+                            "size": 25,
+                            "cluster_id": 11,
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        persona_root = tmp_root / "personas"
+        persona_root.mkdir()
+        _write_persona(
+            persona_root,
+            "alpha-memory",
+            "Alpha Memory",
+            ["memory", "cognition"],
+            "Memory boundaries and retrieval",
+            "Memory lens",
+        )
+        _write_persona(
+            persona_root,
+            "beta-systems",
+            "Beta Systems",
+            ["systems", "verification"],
+            "Verification and controls",
+            "Systems lens",
+        )
+        _write_persona(
+            persona_root,
+            "gamma-outside",
+            "Gamma Outside",
+            ["ecology", "mycology"],
+            "Ecological succession",
+            "Outsider lens",
+        )
+
+        seen_prompts: list[str] = []
+
+        def recording_completion(prompt: str, max_tokens: int, temperature: float) -> str:
+            seen_prompts.append(prompt)
+            return deterministic_completion(prompt, max_tokens, temperature)
+
+        shelf_root = tmp_root / "shelf"
+        service = WisdomService(
+            graph=LocalGraphIndex(graph_path),
+            personas=PersonaPool(roots=[persona_root]),
+            reader=FixtureTranscriptReader(),
+            shelf=LibraryShelf(shelf_root),
+            lens=LensRotator(complete_fn=recording_completion),
+        )
+        server = WisdomServer(port=0, service=service, web_root=REPO_ROOT / "web")
+        thread = threading.Thread(target=server.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        return tmp, tmp_root, shelf_root, seen_prompts, server, thread
+
+    @staticmethod
+    def _req(port: int, method: str, path: str, body: dict[str, object] | None = None, headers: dict[str, str] | None = None):
+        raw = None if body is None else json.dumps(body).encode("utf-8")
+        req_headers = dict(headers or {})
+        if body is not None and "Content-Type" not in req_headers:
+            req_headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=raw, headers=req_headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_multi_session_collision_curate_strict_slice_and_contradiction_reframe(self) -> None:
+        tmp, _tmp_root, _shelf_root, seen_prompts, server, thread = self._serve_collision_fixture()
+        try:
+            # Strict slice keeps ONLY the 2 pinned collision nodes across clusters/agents
+            status, curated = self._req(
+                server.port,
+                "POST",
+                "/api/curate",
+                {
+                    "session_ids": ["hermes:fixture-alpha", "claude:fixture-beta"],
+                    "limit": 5,
+                    "strict_slice": True,
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(curated["session_ids"], ["hermes:fixture-alpha", "claude:fixture-beta"])
+            self.assertNotIn("devin:fixture-gamma", curated["session_ids"])
+            self.assertGreaterEqual(len(curated["blocks"]), 4)
+
+            for mode in ("breakthrough", "story", "critique"):
+                with self.subTest(mode=mode):
+                    status, reframed = self._req(
+                        server.port,
+                        "POST",
+                        "/api/reframe",
+                        {
+                            "blocks": curated["blocks"],
+                            "persona_slug": "alpha-memory",
+                            "mode": mode,
+                            "prompt_style": "contradiction_resolution",
+                        },
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertEqual(reframed["mode"], mode)
+                    self.assertEqual(reframed["prompt_style"], "contradiction_resolution")
+                    self.assertGreater(len(reframed[mode]), 220)
+                    self.assertIn("CONTRADICTION -> RESOLUTION", seen_prompts[-1])
+                    self.assertIn("hermes:fixture-alpha", seen_prompts[-1])
+                    self.assertIn("claude:fixture-beta", seen_prompts[-1])
+
+            status, err = self._req(
+                server.port,
+                "POST",
+                "/api/reframe",
+                {
+                    "blocks": curated["blocks"],
+                    "persona_slug": "alpha-memory",
+                    "mode": "breakthrough",
+                    "prompt_style": "unsupported_style",
+                },
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("prompt_style", err["error"])
+        finally:
+            server.httpd.shutdown()
+            server.close()
+            thread.join(timeout=5)
+            tmp.cleanup()
+
+    def test_minted_synthesis_save_and_list_roundtrip_and_boundary(self) -> None:
+        tmp, tmp_root, shelf_root, _seen_prompts, server, thread = self._serve_collision_fixture()
+        try:
+            # Non-synthesis shelf artifact without parent_session_ids should not mint a marble
+            status, plain_saved = self._req(
+                server.port,
+                "POST",
+                "/api/save",
+                {
+                    "title": "Plain Shelf Note",
+                    "content": "# Plain Shelf Note\n\nNo parent session links here.\n",
+                    "metadata": {"mode": "story"},
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertIsNone(plain_saved["synthesis"])
+
+            # Fluid collision synthesis with duplicate parent_session_ids -> minted synthesis
+            content = (
+                "# Collision Synthesis: Memory × Delegation\n\n"
+                "Reconciling privacy boundaries with verification lanes "
+                "[cite: hermes:fixture-alpha :: \"We need a privacy preserving memory graph\"] "
+                "and [cite: claude:fixture-beta :: \"Parallel delegation lanes worked best\"].\n"
+            )
+            status, saved = self._req(
+                server.port,
+                "POST",
+                "/api/save",
+                {
+                    "title": "Collision Synthesis: Memory x Delegation",
+                    "content": content,
+                    "metadata": {
+                        "selection_kind": "collision",
+                        "mode": "breakthrough",
+                        "prompt_style": "contradiction_resolution",
+                        "persona_slug": "alpha-memory",
+                        "parent_session_ids": [
+                            "hermes:fixture-alpha",
+                            "claude:fixture-beta",
+                            "hermes:fixture-alpha",
+                        ],
+                    },
+                },
+            )
+            self.assertEqual(status, 200)
+            synth = saved["synthesis"]
+            self.assertIsInstance(synth, dict)
+            self.assertEqual(synth["id"], f"synthesis:{saved['filename']}")
+            self.assertEqual(synth["filename"], saved["filename"])
+            self.assertEqual(synth["mode"], "breakthrough")
+            self.assertEqual(synth["prompt_style"], "contradiction_resolution")
+            self.assertEqual(synth["persona_slug"], "alpha-memory")
+            self.assertEqual(synth["parent_session_ids"], ["hermes:fixture-alpha", "claude:fixture-beta"])
+
+            saved_text = (shelf_root / saved["filename"]).read_text(encoding="utf-8")
+            self.assertIn("parent_session_ids", saved_text)
+
+            status, listed = self._req(server.port, "GET", "/api/syntheses")
+            self.assertEqual(status, 200)
+            syntheses = listed["syntheses"]
+            self.assertEqual(len(syntheses), 1)
+            self.assertEqual(syntheses[0]["filename"], saved["filename"])
+            self.assertEqual(syntheses[0]["parent_session_ids"], ["hermes:fixture-alpha", "claude:fixture-beta"])
+            self.assertNotIn(str(tmp_root), json.dumps(listed))
+            self.assertNotIn(plain_saved["filename"], {s["filename"] for s in syntheses})
+
+            # Boundary guard on GET /api/syntheses
+            status, _ = self._req(
+                server.port,
+                "GET",
+                "/api/syntheses",
+                headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(status, 403)
+        finally:
+            server.httpd.shutdown()
+            server.close()
+            thread.join(timeout=5)
+            tmp.cleanup()
 
 
 class ZPublicGraphIntegrityTestCase(unittest.TestCase):

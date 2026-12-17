@@ -9,15 +9,18 @@ stdlib-only and never binds a non-loopback interface.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
+import re
 import threading
 import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from live_delta import GraphRefresher, LiveDeltaCollector
 from memory_refresher import SessionMemoryRefresher
@@ -34,6 +37,54 @@ from wisdom_library import (
 ROOT = Path(__file__).resolve().parent
 WEB_ROOT = ROOT / "web"
 MAX_API_BODY_BYTES = 2 * 1024 * 1024
+AWAY_GAP_THRESHOLD_HOURS = 6.0
+AWAY_MAX_THREADS = 5
+DEFAULT_FAVORITE_PROBLEMS_PATH = Path.home() / ".config" / "atlas-4d" / "favorite-problems.json"
+MIN_RECOMMENDED_FAVORITE_PROBLEMS = 5
+MAX_FAVORITE_PROBLEMS = 12
+MAX_FAVORITE_PROBLEM_LENGTH = 240
+FAVORITE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+FAVORITE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+DEFAULT_FAVORITE_PROBLEMS = (
+    "How do we cure multi-agent session amnesia?",
+    "What am I missing outside coding logs?",
+    "Where do recurring debugging knots point to a missing abstraction?",
+    "Which ideas keep resurfacing across separate projects without converging?",
+    "What high-leverage tool or habit would eliminate half of today's friction?",
+)
+ROUTINE_KEYWORDS = (
+    "routine ledger",
+    "fleet health",
+    "watchdog",
+    "daily pulse",
+    "daily tidy",
+    "self-review",
+    "crumpet-unlock-watch",
+    "marketplace deal scan",
+    "fleet-consolidation-scout",
+    "dispatcher",
+    "market desk",
+)
+
+
+def _finite_timestamp(value: object) -> float | None:
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ts) or ts <= 0:
+        return None
+    return ts
+
+
+def _compute_lifecycle(min_start: float, max_end: float, ref_now: float) -> str:
+    active_days = max(0.0, (ref_now - max_end) / 86400.0)
+    span_days = max(0.0, (max_end - min_start) / 86400.0)
+    if active_days <= 7.0:
+        return "Emerging" if span_days < 21.0 else "Peaking"
+    if active_days <= 30.0:
+        return "Cooling"
+    return "Dormant"
 
 
 class LocalGraphIndex:
@@ -162,11 +213,14 @@ class LocalGraphIndex:
         cluster_id: str | None = None,
         session_ids: Iterable[str] | None = None,
         limit: int = 10,
+        exact: bool = False,
+        extra_known_ids: Iterable[str] | None = None,
     ) -> list[str]:
         limit = max(5, min(15, int(limit or 10)))
         explicit = [str(s) for s in (session_ids or []) if s]
+        known_extra = {str(s) for s in (extra_known_ids or []) if s}
         if explicit:
-            unknown = [sid for sid in explicit if sid not in self.nodes]
+            unknown = [sid for sid in explicit if sid not in self.nodes and sid not in known_extra]
             if unknown:
                 raise ValueError(f"unknown session id(s): {', '.join(unknown[:3])}")
             chosen = []
@@ -175,6 +229,8 @@ class LocalGraphIndex:
                     chosen.append(sid)
                 if len(chosen) >= limit:
                     return chosen
+            if exact:
+                return chosen[:limit]
             first_node = self.nodes.get(chosen[0]) if chosen else None
             cluster_numeric = first_node.get("cluster_id") if first_node else None
             if cluster_numeric is not None:
@@ -235,6 +291,335 @@ class LocalGraphIndex:
             if len(chosen) >= limit:
                 return
 
+    def _cluster_for_node(self, node: dict[str, object]) -> dict[str, object] | None:
+        cid = node.get("cluster_id")
+        if cid is None:
+            return None
+        key = str(cid)
+        return self.clusters.get(key) or self.clusters.get(
+            key[5:] if key.startswith("idea:") else f"idea:{key}"
+        )
+
+    @staticmethod
+    def _is_routine_node(node: dict[str, object], cluster: dict[str, object] | None) -> bool:
+        role = str((cluster or {}).get("role") or "").strip().lower()
+        if role == "routine":
+            return True
+        if str(node.get("source") or "").strip().lower() == "cron":
+            return True
+        haystack = f"{node.get('title') or ''} {node.get('project') or ''}".lower()
+        return any(kw in haystack for kw in ROUTINE_KEYWORDS)
+
+    def away_brief(
+        self,
+        now: float | None = None,
+        limit: int = AWAY_MAX_THREADS,
+        gap_hours_threshold: float = AWAY_GAP_THRESHOLD_HOURS,
+    ) -> dict[str, object]:
+        """Return 3-5 recent non-routine threads plus the latest inactivity gap."""
+        clamped_limit = max(1, min(AWAY_MAX_THREADS, int(limit or AWAY_MAX_THREADS)))
+        now_ts = float(now if now is not None else time.time())
+        ref_now = max(now_ts, self.generated_at)
+
+        candidates: list[tuple[float, str, dict[str, object], dict[str, object] | None]] = []
+        for node in self.nodes.values():
+            sid = str(node.get("id") or "")
+            if not sid:
+                continue
+            cluster = self._cluster_for_node(node)
+            if self._is_routine_node(node, cluster):
+                continue
+            last_ts = _finite_timestamp(node.get("end")) or _finite_timestamp(node.get("start"))
+            if last_ts is None:
+                continue
+            candidates.append((last_ts, sid, node, cluster))
+
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        if not candidates:
+            return {
+                "gap_hours": 0.0,
+                "gap_detected": False,
+                "auto_active": False,
+                "window_label": "No active non-routine threads",
+                "reference_time": round(ref_now, 3),
+                "threads": [],
+            }
+
+        newest_ts = candidates[0][0]
+        current_gap_hours = max(0.0, (ref_now - newest_ts) / 3600.0)
+        gap_hours = round(current_gap_hours, 2)
+        gap_detected = current_gap_hours >= gap_hours_threshold
+
+        if not gap_detected:
+            scan_upto = min(len(candidates) - 1, clamped_limit)
+            for idx in range(scan_upto):
+                pair_gap = (candidates[idx][0] - candidates[idx + 1][0]) / 3600.0
+                if pair_gap > gap_hours_threshold:
+                    gap_hours = round(pair_gap, 2)
+                    gap_detected = True
+                    break
+
+        chosen = candidates[:clamped_limit]
+        threads: list[dict[str, object]] = []
+        for last_ts, sid, node, cluster in chosen:
+            c_start = _finite_timestamp((cluster or {}).get("start")) or _finite_timestamp(node.get("start")) or last_ts
+            c_end = _finite_timestamp((cluster or {}).get("end")) or last_ts
+            idle_hours = round(max(0.0, (ref_now - last_ts) / 3600.0), 2)
+            threads.append(
+                {
+                    "id": sid,
+                    "title": str(node.get("title") or sid),
+                    "agent": str(node.get("agent") or "hermes"),
+                    "project": str(node.get("project") or ""),
+                    "last_activity_at": round(last_ts, 3),
+                    "cluster_id": cluster.get("id") if cluster else None,
+                    "cluster_label": str((cluster or {}).get("label") or ""),
+                    "cluster_role": str((cluster or {}).get("role") or "Active Build"),
+                    "life_cycle": _compute_lifecycle(c_start, c_end, ref_now),
+                    "gap_hours": gap_hours if gap_detected else idle_hours,
+                    "idle_hours": idle_hours,
+                }
+            )
+
+        window_label = (
+            f"{gap_hours:.1f}h inactivity gap"
+            if gap_detected
+            else f"Latest active window ({gap_hours:.1f}h idle)"
+        )
+        return {
+            "gap_hours": gap_hours,
+            "gap_detected": gap_detected,
+            "auto_active": gap_detected,
+            "window_label": window_label,
+            "reference_time": round(ref_now, 3),
+            "threads": threads,
+        }
+
+
+class FavoriteProblemsStore:
+    """Thread-safe JSON store for Feynman's 5-12 Standing Questions."""
+
+    def __init__(
+        self,
+        path: Path | str = DEFAULT_FAVORITE_PROBLEMS_PATH,
+        *,
+        clock: Callable[[], float] = time.time,
+        seed_defaults: bool = True,
+    ):
+        self.path = Path(path)
+        self.clock = clock
+        self.seed_defaults = bool(seed_defaults)
+        self._lock = threading.RLock()
+        self._seeded_cache: list[dict[str, object]] | None = None
+
+    @staticmethod
+    def _clean_question(value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("question must be a string")
+        cleaned = FAVORITE_CONTROL_RE.sub(" ", value)
+        cleaned = " ".join(cleaned.split()).strip()
+        if len(cleaned) < 3:
+            raise ValueError("question must be at least 3 characters")
+        if len(cleaned) > MAX_FAVORITE_PROBLEM_LENGTH:
+            raise ValueError(f"question must be at most {MAX_FAVORITE_PROBLEM_LENGTH} characters")
+        return cleaned
+
+    @staticmethod
+    def _validate_id(value: object) -> str:
+        if not isinstance(value, str) or not FAVORITE_ID_RE.fullmatch(value.strip()):
+            raise ValueError("id must be a valid standing question identifier")
+        return value.strip()
+
+    @staticmethod
+    def _make_id(question: str, existing_ids: set[str]) -> str:
+        slug = re.sub(r"[^a-z0-9]+", "-", question.lower()).strip("-")[:24].strip("-")
+        digest = hashlib.sha256(question.encode("utf-8")).hexdigest()[:8]
+        base = f"fp-{slug}-{digest}" if slug else f"fp-{digest}"
+        candidate = base[:64]
+        suffix = 2
+        while candidate in existing_ids:
+            tail = f"-{suffix}"
+            candidate = base[: 64 - len(tail)] + tail
+            suffix += 1
+        return candidate
+
+    def _build_seed_items(self) -> list[dict[str, object]]:
+        if not self.seed_defaults:
+            return []
+        if self._seeded_cache is None:
+            now_ts = round(float(self.clock()), 3)
+            items: list[dict[str, object]] = []
+            seen: set[str] = set()
+            for idx, text in enumerate(DEFAULT_FAVORITE_PROBLEMS, start=1):
+                qid = f"fp-seed-{idx}"
+                seen.add(qid)
+                items.append({
+                    "id": qid,
+                    "question": text,
+                    "created_at": now_ts,
+                    "updated_at": now_ts,
+                })
+            self._seeded_cache = items
+        return [dict(item) for item in self._seeded_cache]
+
+    def _normalize_loaded(self, raw: object) -> list[dict[str, object]]:
+        records = raw.get("questions") if isinstance(raw, dict) else raw
+        if not isinstance(records, list):
+            return []
+        items: list[dict[str, object]] = []
+        seen_ids: set[str] = set()
+        now_ts = round(float(self.clock()), 3)
+        for entry in records[:MAX_FAVORITE_PROBLEMS]:
+            if isinstance(entry, str):
+                text = self._clean_question(entry)
+                qid = self._make_id(text, seen_ids)
+                created = now_ts
+                updated = now_ts
+            elif isinstance(entry, dict):
+                try:
+                    text = self._clean_question(entry.get("question"))
+                except ValueError:
+                    continue
+                raw_id = entry.get("id")
+                if isinstance(raw_id, str) and FAVORITE_ID_RE.fullmatch(raw_id.strip()) and raw_id.strip() not in seen_ids:
+                    qid = raw_id.strip()
+                else:
+                    qid = self._make_id(text, seen_ids)
+                created = _finite_timestamp(entry.get("created_at")) or now_ts
+                updated = _finite_timestamp(entry.get("updated_at")) or created
+            else:
+                continue
+            seen_ids.add(qid)
+            items.append({
+                "id": qid,
+                "question": text,
+                "created_at": round(created, 3),
+                "updated_at": round(updated, 3),
+            })
+        return items
+
+    def _read_locked(self) -> list[dict[str, object]]:
+        if self.path.is_symlink():
+            raise ValueError("favorite-problems store path cannot be a symlink")
+        if not self.path.exists():
+            return self._build_seed_items()
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return self._normalize_loaded(raw)
+
+    def _write_locked(self, items: list[dict[str, object]]) -> None:
+        if self.path.is_symlink():
+            raise ValueError("favorite-problems store path cannot be a symlink")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "questions": items,
+        }
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def list_questions(self) -> dict[str, object]:
+        with self._lock:
+            items = self._read_locked()
+            return {
+                "questions": items,
+                "min_recommended": MIN_RECOMMENDED_FAVORITE_PROBLEMS,
+                "max_count": MAX_FAVORITE_PROBLEMS,
+            }
+
+    def add_question(self, question: object) -> dict[str, object]:
+        text = self._clean_question(question)
+        with self._lock:
+            items = self._read_locked()
+            if len(items) >= MAX_FAVORITE_PROBLEMS:
+                raise ValueError(f"maximum {MAX_FAVORITE_PROBLEMS} standing questions allowed")
+            lowered = text.lower()
+            if any(str(item.get("question") or "").lower() == lowered for item in items):
+                raise ValueError("standing question already exists")
+            existing_ids = {str(item["id"]) for item in items}
+            now_ts = round(float(self.clock()), 3)
+            created = {
+                "id": self._make_id(text, existing_ids),
+                "question": text,
+                "created_at": now_ts,
+                "updated_at": now_ts,
+            }
+            items.append(created)
+            self._write_locked(items)
+            return {
+                "ok": True,
+                "action": "add",
+                "question": created,
+                "questions": items,
+                "min_recommended": MIN_RECOMMENDED_FAVORITE_PROBLEMS,
+                "max_count": MAX_FAVORITE_PROBLEMS,
+            }
+
+    def update_question(self, question_id: object, question: object) -> dict[str, object]:
+        qid = self._validate_id(question_id)
+        text = self._clean_question(question)
+        with self._lock:
+            items = self._read_locked()
+            lowered = text.lower()
+            target = None
+            for item in items:
+                if item["id"] == qid:
+                    target = item
+                elif str(item.get("question") or "").lower() == lowered:
+                    raise ValueError("standing question already exists")
+            if target is None:
+                raise ValueError(f"unknown standing question id: {qid}")
+            target["question"] = text
+            target["updated_at"] = round(float(self.clock()), 3)
+            self._write_locked(items)
+            return {
+                "ok": True,
+                "action": "update",
+                "question": dict(target),
+                "questions": items,
+                "min_recommended": MIN_RECOMMENDED_FAVORITE_PROBLEMS,
+                "max_count": MAX_FAVORITE_PROBLEMS,
+            }
+
+    def delete_question(self, question_id: object) -> dict[str, object]:
+        qid = self._validate_id(question_id)
+        with self._lock:
+            items = self._read_locked()
+            remaining = [item for item in items if item["id"] != qid]
+            if len(remaining) == len(items):
+                raise ValueError(f"unknown standing question id: {qid}")
+            self._write_locked(remaining)
+            return {
+                "ok": True,
+                "action": "delete",
+                "deleted_id": qid,
+                "questions": remaining,
+                "min_recommended": MIN_RECOMMENDED_FAVORITE_PROBLEMS,
+                "max_count": MAX_FAVORITE_PROBLEMS,
+            }
+
+    def mutate(self, payload: dict[str, object]) -> dict[str, object]:
+        if not isinstance(payload, dict):
+            raise ValueError("JSON body must be an object")
+        raw_action = payload.get("action")
+        if raw_action is None:
+            action = "update" if (payload.get("id") is not None and "question" in payload) else "add"
+        elif isinstance(raw_action, str):
+            action = raw_action.strip().lower()
+        else:
+            raise ValueError("action must be a string")
+
+        if action == "add":
+            return self.add_question(payload.get("question"))
+        if action == "update":
+            return self.update_question(payload.get("id"), payload.get("question"))
+        if action == "delete":
+            return self.delete_question(payload.get("id"))
+        raise ValueError("action must be add, update, or delete")
+
 
 class WisdomService:
     """Coordinates graph lookup, transcript extraction, lenses, and shelves."""
@@ -249,7 +634,10 @@ class WisdomService:
         delta_collector: LiveDeltaCollector | None = None,
         graph_refresher: GraphRefresher | None = None,
         refresher: SessionMemoryRefresher | None = None,
+        favorite_problems: FavoriteProblemsStore | None = None,
+        favorite_problems_path: Path | str | None = None,
         stream_interval: float = 10.0,
+        clock: Callable[[], float] = time.time,
     ):
         self.graph = graph or LocalGraphIndex()
         self.personas = personas or PersonaPool()
@@ -267,7 +655,12 @@ class WisdomService:
             delta_collector=self.delta_collector,
             lens_provider=self.lens,
         )
+        self.favorite_problems = favorite_problems or FavoriteProblemsStore(
+            favorite_problems_path if favorite_problems_path is not None else DEFAULT_FAVORITE_PROBLEMS_PATH,
+            clock=clock,
+        )
         self.stream_interval = max(0.05, float(stream_interval))
+        self.clock = clock
 
     def lens(self) -> LensRotator:
         if self._lens is None:
@@ -281,10 +674,24 @@ class WisdomService:
         return self.graph.search(query)
 
     def curate(self, payload: dict[str, object]) -> dict[str, object]:
+        raw_session_ids = payload.get("session_ids") if isinstance(payload.get("session_ids"), list) else None
+        strict_slice = bool(payload.get("strict_slice"))
+        extra_known_ids: set[str] = set()
+        if raw_session_ids:
+            missing_from_graph = [str(s) for s in raw_session_ids if s and str(s) not in self.graph.nodes]
+            if missing_from_graph:
+                live_sessions = self.live_delta(since=0.0).get("sessions") or []
+                extra_known_ids = {
+                    str(item.get("id"))
+                    for item in live_sessions
+                    if isinstance(item, dict) and item.get("id")
+                }
         ids = self.graph.resolve_slice(
             cluster_id=payload.get("cluster_id"),
-            session_ids=payload.get("session_ids") if isinstance(payload.get("session_ids"), list) else None,
+            session_ids=raw_session_ids,
             limit=int(payload.get("limit") or 10),
+            exact=strict_slice,
+            extra_known_ids=extra_known_ids,
         )
         if not ids:
             raise ValueError("no sessions found for the requested cluster/session slice")
@@ -321,19 +728,42 @@ class WisdomService:
         mode = str(payload.get("mode") or "breakthrough")
         if mode not in ("breakthrough", "story", "critique"):
             raise ValueError("mode must be breakthrough, story, or critique")
+        prompt_style = str(payload.get("prompt_style") or "").strip().lower()
+        if prompt_style not in ("", "standard", "contradiction_resolution"):
+            raise ValueError("prompt_style must be standard or contradiction_resolution")
         persona = self.personas.get_persona(slug)
-        output = self.lens().rotate_lens(blocks, persona, mode)
-        return {mode: output, "mode": mode, "persona": self.personas.get_persona(slug) | {"body": ""}, "lane": self.lens().lane_info}
+        output = self.lens().rotate_lens(blocks, persona, mode, prompt_style=prompt_style)
+        return {
+            mode: output,
+            "mode": mode,
+            "prompt_style": prompt_style or "standard",
+            "persona": self.personas.get_persona(slug) | {"body": ""},
+            "lane": self.lens().lane_info,
+        }
 
     def save(self, payload: dict[str, object]) -> dict[str, object]:
         title = str(payload.get("title") or "")
         content = str(payload.get("content") or "")
-        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        metadata = dict(payload.get("metadata")) if isinstance(payload.get("metadata"), dict) else {}
+        if isinstance(payload.get("parent_session_ids"), list) and "parent_session_ids" not in metadata:
+            metadata["parent_session_ids"] = payload["parent_session_ids"]
+        if "parent_session_ids" in metadata:
+            metadata["parent_session_ids"] = self.shelf.normalize_parent_ids(metadata.get("parent_session_ids"))
         path = self.shelf.save(title, content, metadata)
-        return {"path": str(path), "filename": path.name}
+        synthesis = None
+        if metadata.get("parent_session_ids"):
+            try:
+                text = self.shelf.read_shelf(path.name)
+                synthesis = self.shelf.synthesis_record(path.name, text)
+            except (OSError, ValueError):
+                synthesis = None
+        return {"path": str(path), "filename": path.name, "synthesis": synthesis}
 
     def shelves(self) -> list[dict[str, object]]:
         return self.shelf.list_shelves()
+
+    def syntheses(self) -> list[dict[str, object]]:
+        return self.shelf.list_syntheses()
 
     def reload_graph(self) -> tuple[float | None, int]:
         return self.graph.reload()
@@ -351,6 +781,15 @@ class WisdomService:
 
     def refresh_status(self) -> dict[str, object]:
         return self.graph_refresher.status()
+
+    def away_brief(self, limit: int = AWAY_MAX_THREADS) -> dict[str, object]:
+        return self.graph.away_brief(now=float(self.clock()), limit=limit)
+
+    def list_favorite_problems(self) -> dict[str, object]:
+        return self.favorite_problems.list_questions()
+
+    def mutate_favorite_problems(self, payload: dict[str, object]) -> dict[str, object]:
+        return self.favorite_problems.mutate(payload)
 
     def refresh_session(self, payload: dict[str, object]) -> dict[str, object]:
         raw_id = payload.get("session_id")
@@ -513,10 +952,31 @@ class WisdomRequestHandler(SimpleHTTPRequestHandler):
             params = urllib.parse.parse_qs(parsed.query)
             self._json(200, self.service.search((params.get("q") or [""])[0]))
             return
-        if parsed.path in {"/api/live-delta", "/api/live-stream", "/api/refresh-status", "/api/shelves"} or parsed.path.startswith("/api/shelves/"):
+        if parsed.path in {"/api/away-brief", "/api/favorite-problems", "/api/live-delta", "/api/live-stream", "/api/refresh-status", "/api/shelves", "/api/syntheses"} or parsed.path.startswith("/api/shelves/"):
             if not self._browser_boundary_ok():
                 self._error(403, "forbidden host or origin")
                 return
+        if parsed.path == "/api/favorite-problems":
+            try:
+                self._json(200, self.service.list_favorite_problems())
+            except ValueError as exc:
+                self._error(400, str(exc))
+            return
+        if parsed.path == "/api/away-brief":
+            params = urllib.parse.parse_qs(parsed.query)
+            raw_limit = (params.get("limit") or [None])[0]
+            limit = AWAY_MAX_THREADS
+            if raw_limit is not None and raw_limit.strip():
+                try:
+                    limit = int(raw_limit)
+                except ValueError:
+                    self._error(400, "limit must be an integer")
+                    return
+                if limit < 1 or limit > AWAY_MAX_THREADS:
+                    self._error(400, f"limit must be between 1 and {AWAY_MAX_THREADS}")
+                    return
+            self._json(200, self.service.away_brief(limit=limit))
+            return
         if parsed.path in {"/api/live-delta", "/api/live-stream"}:
             try:
                 since = self._read_since_param(parsed)
@@ -533,6 +993,9 @@ class WisdomRequestHandler(SimpleHTTPRequestHandler):
             return
         if parsed.path == "/api/shelves":
             self._json(200, {"shelves": self.service.shelves()})
+            return
+        if parsed.path == "/api/syntheses":
+            self._json(200, {"syntheses": self.service.syntheses()})
             return
         if parsed.path.startswith("/api/shelves/"):
             if not self._browser_boundary_ok():
@@ -619,6 +1082,8 @@ class WisdomRequestHandler(SimpleHTTPRequestHandler):
                 self._json(200, self.service.refresh_graph())
             elif parsed.path == "/api/refresh-session":
                 self._json(200, self.service.refresh_session(payload))
+            elif parsed.path == "/api/favorite-problems":
+                self._json(200, self.service.mutate_favorite_problems(payload))
             else:
                 self._error(404, "unknown API endpoint")
         except LensError as exc:

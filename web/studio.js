@@ -9,6 +9,7 @@ import { bootStrata } from './strata.js';
 import { bootGps } from './app.js';
 import { LiveFeedController } from './live-feed.js';
 import { SessionRefresherPanel } from './refresher-ui.js';
+import { QuestionMatcher } from './question-gravity.js';
 
 const AGENT_HEX = { hermes: '#39d98a', devin: '#67a8ff', claude: '#c783ff', aside: '#ff9e5e' };
 const ALL_AGENTS = ['hermes', 'devin', 'claude', 'aside'];
@@ -245,11 +246,20 @@ class StudioShell {
     this.railEl = $('studio-rail');
     this.railToggle = $('rail-toggle');
     this.railLayers = $('rail-layers');
+    this.railLayersControls = $('rail-layers-controls') || this.railLayers;
+    this.questionsCountEl = $('rail-questions-count');
+    this.questionFormEl = $('question-form');
+    this.questionInputEl = $('question-input');
+    this.questionAddBtn = $('question-add');
+    this.questionErrorEl = $('question-error');
+    this.questionListEl = $('question-list');
     this.railShelves = $('rail-shelves');
     this.commandEl = $('studio-command');
     this.timelineBox = $('studio-timeline');
     this.timelineBtn = $('cmd-timeline');
     this.dockEl = $('studio-dock');
+    this.awayToggleBtn = $('away-toggle');
+    this.awayDockEl = $('dock-away');
     this.detailsEl = $('dock-details');
     this.wisdomPaneEl = $('dock-wisdom');
     this.perspectiveBtn = $('cmd-perspective');
@@ -278,14 +288,30 @@ class StudioShell {
     this.perspective = 'survey';
     this.insideBand = 0;      // user-picked stratum for Step inside (default: this week)
     this.citationFocus = null; // {ids, accentHex} — survives view switches
+    this.awayBrief = null;
+    this.awayThreads = [];
+    this.awayActive = false;
+    this.favoriteProblems = [];
+    this.favoriteProblemsConfig = { minRecommended: 5, maxCount: 12 };
+    this.favoriteProblemsAvailable = true;
+    this.questionMatcher = new QuestionMatcher();
+    this.questionMatches = { byQuestion: new Map(), byNode: new Map() };
+    this.collisionItems = [];
+    this.syntheses = [];
+    this.synthesesById = new Map();
+    this.synthesesByParent = new Map();
+    this.activeDockTab = 'details';
 
     this.wisdom = new WisdomDrawer(this.root.querySelector('#wisdom-drawer'), {
-      onSaved: () => this.refreshShelves(),
+      onSaved: (_filename, minted) => this.onWisdomSaved(minted),
       resolveSession: (id) => this.nodesById.get(String(id))
         || this.nodesById.get(String(id).replace(/^idea:/, ''))
         || null,
       onHighlight: (ids, accent) => this.highlightSessions(ids, accent),
-      onFlyTo: (id) => this.flyToSession(id)
+      onFlyTo: (id) => this.flyToSession(id),
+      onCollisionRemove: (id) => this.removeCollisionNode(id),
+      onCollisionClear: () => this.clearCollisionTray(),
+      onSurpriseCollision: () => this.triggerSurpriseCollision()
     });
     this.wisdom.setSelection(null); // show instructions before any selection
     this.refresher = new SessionRefresherPanel({ fetchJson, copyText });
@@ -311,10 +337,19 @@ class StudioShell {
     });
     this.root.querySelector('#cmd-wisdom').addEventListener('click', () => this.openDock('wisdom', { wisdomMain: true }));
     this.root.querySelector('#cmd-reset').addEventListener('click', () => this.setPerspective('survey'));
+    if (this.awayToggleBtn) {
+      this.awayToggleBtn.addEventListener('click', () => this.setAwayActive(!this.awayActive));
+    }
     this.perspectiveBtn.addEventListener('click', () => {
       this.setPerspective(this.perspective === 'inside' ? 'survey' : 'inside');
     });
     this.timelineBtn.addEventListener('click', () => this.toggleTimeline());
+    if (this.questionFormEl) {
+      this.questionFormEl.addEventListener('submit', (event) => {
+        event.preventDefault();
+        this.addFavoriteProblem();
+      });
+    }
 
     window.addEventListener('keydown', (event) => {
       const tag = document.activeElement ? document.activeElement.tagName : '';
@@ -380,6 +415,7 @@ class StudioShell {
     if (this.searchIndex) {
       this.searchIndex.setNodes(combinedNodes, (this.graph && this.graph.clusters) || []);
     }
+    this.recomputeQuestionMatches();
   }
 
   applyLiveDelta(payload) {
@@ -393,8 +429,10 @@ class StudioShell {
     if (this.engines.strata && typeof this.engines.strata.setLiveSessions === 'function') {
       this.engines.strata.setLiveSessions(this.liveSessions);
     }
-    if (this.selection && this.selection.kind === 'session'
-        && this.liveNodesById.has(this.selection.id)
+    this.renderRailQuestions();
+    if (this.selection
+        && ((this.selection.kind === 'session' && this.liveNodesById.has(this.selection.id))
+          || this.selection.kind === 'question')
         && !this.dockEl.hidden && !this.detailsEl.hidden) {
       this.renderDetails();
     }
@@ -434,6 +472,8 @@ class StudioShell {
 
     this.loadGraphData(newGraph);
     await this.switchView(targetView, { replace: false });
+    await Promise.all([this.loadAwayBrief({ preserveToggle: true }), this.loadSyntheses()]);
+    this.syncCollisionEngine();
     if (this.selection) this.setSelection(this.selection);
     this.renderRailLayers();
   }
@@ -465,6 +505,7 @@ class StudioShell {
 
     const requested = new URLSearchParams(location.search).get('view');
     await this.switchView(requested === 'gps' ? 'gps' : 'strata', { replace: false });
+    await Promise.all([this.loadAwayBrief(), this.loadFavoriteProblems(), this.loadSyntheses()]);
 
     this.liveFeed = new LiveFeedController({
       brandEl: this.root.querySelector('#studio-brand'),
@@ -491,7 +532,17 @@ class StudioShell {
         strata: Boolean(this.engines.strata),
         gps: Boolean(this.engines.gps)
       }),
-      live: () => (this.liveFeed ? this.liveFeed.getState() : null)
+      live: () => (this.liveFeed ? this.liveFeed.getState() : null),
+      away: () => ({
+        active: this.awayActive,
+        gapHours: this.awayBrief ? Number(this.awayBrief.gap_hours || 0) : 0,
+        threads: this.awayThreads.map((t) => String(t.id))
+      }),
+      setAwayActive: (next) => this.setAwayActive(next),
+      questions: () => this.favoriteProblems.map((q) => ({ ...q })),
+      collision: () => this.collisionItems.map((c) => ({ ...c })),
+      syntheses: () => this.syntheses.map((s) => ({ ...s })),
+      triggerSurpriseCollision: () => this.triggerSurpriseCollision()
     };
   }
 
@@ -506,7 +557,8 @@ class StudioShell {
         container,
         active: false,
         onSelect: (sel) => this.onEngineSelect(sel),
-        onDepth: (d) => this.onDepth(d)
+        onDepth: (d) => this.onDepth(d),
+        onCollisionToggle: (node) => this.toggleCollisionNode(node)
       })
       : bootGps({
         graph: this.graph,
@@ -523,6 +575,18 @@ class StudioShell {
       }
       if (view === 'strata' && this.liveSessions.length && typeof engine.setLiveSessions === 'function') {
         engine.setLiveSessions(this.liveSessions);
+      }
+      if (view === 'strata' && typeof engine.setFavoriteProblems === 'function') {
+        engine.setFavoriteProblems(this.favoriteProblems);
+      }
+      if (view === 'strata' && typeof engine.setSyntheses === 'function') {
+        engine.setSyntheses(this.syntheses);
+      }
+      if (view === 'strata' && typeof engine.setCollisionIds === 'function') {
+        engine.setCollisionIds(this.collisionItems.map((item) => item.id));
+      }
+      if (this.awayActive && typeof engine.setAwayFocus === 'function') {
+        engine.setAwayFocus(this.awayThreads.map((t) => t.id));
       }
       return engine;
     });
@@ -564,6 +628,7 @@ class StudioShell {
     }
     this.syncViewChrome();
     this.syncHighlights();
+    this.syncAwayEngine();
     if (replace) {
       const url = new URL(location.href);
       url.searchParams.set('mode', 'local');
@@ -680,7 +745,46 @@ class StudioShell {
 
   setSelection(sel) {
     if (!sel) return;
-    const kind = sel.kind === 'cluster' ? 'cluster' : 'session';
+    const kind = sel.kind === 'cluster'
+      ? 'cluster'
+      : (sel.kind === 'question' ? 'question' : (sel.kind === 'synthesis' ? 'synthesis' : 'session'));
+    if (kind === 'synthesis') {
+      const id = String(sel.id);
+      const synth = this.synthesesById.get(id) || sel.synthesis || null;
+      const parentIds = synth && Array.isArray(synth.parent_session_ids)
+        ? synth.parent_session_ids.map(String)
+        : [];
+      this.selection = {
+        kind: 'synthesis',
+        id,
+        filename: String((synth && synth.filename) || sel.filename || ''),
+        label: String((synth && synth.title) || sel.label || id),
+        sessionIds: parentIds,
+        synthesis: synth
+      };
+      this.wisdom.setSelection(this.selection);
+      this.renderAwayStrip();
+      this.renderRailQuestions();
+      this.renderDetails();
+      return;
+    }
+    if (kind === 'question') {
+      const id = String(sel.id);
+      const q = this.favoriteProblems.find((item) => String(item.id) === id);
+      const label = q ? String(q.question) : String(sel.label || id);
+      const matches = this.questionMatches.byQuestion.get(id) || [];
+      this.selection = {
+        kind: 'question',
+        id,
+        label,
+        sessionIds: matches.slice(0, 12).map((m) => m.id)
+      };
+      this.wisdom.setSelection(this.selection);
+      this.renderAwayStrip();
+      this.renderRailQuestions();
+      this.renderDetails();
+      return;
+    }
     // Normalize to the canonical graph record: engines may report idea:-style
     // or numeric aliases and inconsistent labels.
     const canonical = kind === 'cluster'
@@ -695,6 +799,8 @@ class StudioShell {
       : String(sel.label || sel.id);
     this.selection = { kind, id, label };
     this.wisdom.setSelection(this.selection);
+    this.renderAwayStrip();
+    this.renderRailQuestions();
     this.renderDetails();
   }
 
@@ -731,6 +837,248 @@ class StudioShell {
     return row;
   }
 
+  isRoutineOrNoiseNode(node) {
+    if (!node) return true;
+    const cKey = this.clusterKeyFor(node);
+    const cluster = cKey ? this.lookupCluster(cKey) : null;
+    const role = String((cluster && cluster.role) || node.cluster_role || '').trim().toLowerCase();
+    if (role === 'routine') return true;
+    if (String(node.source || '').trim().toLowerCase() === 'cron') return true;
+    if (Number(node.size || 0) <= 1 && !node.live) return true;
+    const routineKeywords = [
+      'routine ledger', 'fleet health', 'watchdog', 'daily pulse',
+      'daily tidy', 'self-review', 'crumpet-unlock-watch',
+      'marketplace deal scan', 'fleet-consolidation-scout', 'dispatcher', 'market desk', 'routine ping'
+    ];
+    const hay = `${node.title || ''} ${node.project || ''}`.toLowerCase();
+    return routineKeywords.some((kw) => hay.includes(kw));
+  }
+
+  syncCollisionEngine() {
+    const ids = this.collisionItems.map((item) => String(item.id));
+    if (this.engines.strata && typeof this.engines.strata.setCollisionIds === 'function') {
+      this.engines.strata.setCollisionIds(ids);
+    }
+  }
+
+  toggleCollisionNode(node, { openWisdom = true } = {}) {
+    if (!node || !node.id) return;
+    const sid = String(node.id);
+    const existingIdx = this.collisionItems.findIndex((item) => String(item.id) === sid);
+    if (existingIdx >= 0) {
+      this.collisionItems.splice(existingIdx, 1);
+      this.wisdom.setCollisionItems(this.collisionItems);
+      this.syncCollisionEngine();
+      if (!this.dockEl.hidden && !this.detailsEl.hidden) this.renderDetails();
+      this.wisdom.setStatus(`Unpinned ${node.title || sid} from Collision Tray (${this.collisionItems.length}/5).`);
+      return;
+    }
+    if (this.collisionItems.length >= 5) {
+      this.wisdom.setStatus('Collision Tray is full (5/5). Unpin a marble or click Synthesize collision.');
+      if (openWisdom) this.openDock('wisdom', { wisdomMain: true });
+      return;
+    }
+    const canonical = this.nodesById.get(sid) || node;
+    this.collisionItems.push({
+      id: sid,
+      title: String(canonical.title || sid),
+      agent: String(canonical.agent || 'hermes'),
+      start: Number(canonical.start || 0),
+      end: Number(canonical.end || canonical.start || 0),
+      cluster_id: canonical.cluster_id
+    });
+    this.wisdom.setCollisionItems(this.collisionItems);
+    this.syncCollisionEngine();
+    if (!this.dockEl.hidden && !this.detailsEl.hidden) this.renderDetails();
+    this.wisdom.setStatus(
+      this.collisionItems.length >= 2
+        ? `Pinned ${this.collisionItems.length}/5 marbles — ready to Synthesize collision.`
+        : `Pinned 1/5 (${canonical.title || sid}) — Shift+Click 1–4 more marbles.`
+    );
+    if (openWisdom) this.openDock('wisdom', { wisdomMain: true });
+  }
+
+  removeCollisionNode(id) {
+    const sid = String(id || '');
+    const before = this.collisionItems.length;
+    this.collisionItems = this.collisionItems.filter((item) => String(item.id) !== sid);
+    if (this.collisionItems.length !== before) {
+      this.wisdom.setCollisionItems(this.collisionItems);
+      this.syncCollisionEngine();
+      if (!this.dockEl.hidden && !this.detailsEl.hidden) this.renderDetails();
+    }
+  }
+
+  clearCollisionTray() {
+    this.collisionItems = [];
+    this.wisdom.setCollisionItems([]);
+    this.syncCollisionEngine();
+    if (!this.dockEl.hidden && !this.detailsEl.hidden) this.renderDetails();
+    this.wisdom.setStatus('Collision Tray cleared.');
+  }
+
+  findBisociationPartner(anchor) {
+    if (!anchor) return null;
+    const pinnedSet = new Set(this.collisionItems.map((item) => String(item.id)));
+    const anchorId = String(anchor.id);
+    const anchorTime = Number(anchor.end || anchor.start || 0);
+    const anchorCluster = this.clusterKeyFor(anchor);
+    const anchorX = Number.isFinite(anchor.sx) ? Number(anchor.sx) : 0;
+    const anchorZ = Number.isFinite(anchor.sz) ? Number(anchor.sz) : 0;
+    const candidates = [];
+
+    for (const node of this.nodesById.values()) {
+      if (!node || !node.id) continue;
+      const sid = String(node.id);
+      if (sid === anchorId || pinnedSet.has(sid)) continue;
+      if (this.isRoutineOrNoiseNode(node)) continue;
+      const diffAgent = String(node.agent || '') !== String(anchor.agent || '');
+      const nodeTime = Number(node.end || node.start || 0);
+      const gapDays = (anchorTime > 0 && nodeTime > 0) ? Math.abs(anchorTime - nodeTime) / 86400 : 0;
+      const farInTime = gapDays > 7;
+      if (!diffAgent && !farInTime) continue;
+
+      const diffCluster = this.clusterKeyFor(node) !== anchorCluster;
+      const cKey = this.clusterKeyFor(node);
+      const cluster = cKey ? this.lookupCluster(cKey) : null;
+      const role = String((cluster && cluster.role) || '').toLowerCase();
+      const signalBoost = (role === 'unresolved knot' || role === 'core thesis' || role === 'active build') ? 2.0 : 0.6;
+      const dist = Math.hypot((Number(node.sx) || 0) - anchorX, (Number(node.sz) || 0) - anchorZ);
+      const enabledBoost = this.enabledAgents.has(node.agent) ? 2.5 : 0;
+      const score = enabledBoost
+        + (diffAgent ? 4.0 : 0)
+        + (farInTime ? 3.5 + Math.min(2.0, gapDays / 30) : 0)
+        + (diffCluster ? 3.0 : 0)
+        + signalBoost
+        + Math.min(2.0, dist / 25)
+        + Math.min(1.5, Math.log1p(Number(node.size || 0)) * 0.25);
+      candidates.push({ node, score, diffAgent, gapDays });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => b.score - a.score || String(a.node.id).localeCompare(String(b.node.id)));
+    const pool = candidates.slice(0, Math.min(6, candidates.length));
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+
+  triggerSurpriseCollision() {
+    let anchor = null;
+    if (this.selection && this.selection.kind === 'session') {
+      anchor = this.nodesById.get(this.selection.id) || null;
+    }
+    if (!anchor && this.collisionItems.length) {
+      const last = this.collisionItems[this.collisionItems.length - 1];
+      anchor = this.nodesById.get(String(last.id)) || last;
+    }
+    if (!anchor) {
+      for (const node of this.nodesById.values()) {
+        if (!this.isRoutineOrNoiseNode(node) && Number(node.size || 0) >= 15) {
+          anchor = node;
+          break;
+        }
+      }
+    }
+    if (!anchor) {
+      this.wisdom.setStatus('No eligible signal marbles available for Bisociation Spark.');
+      return;
+    }
+
+    const pick = this.findBisociationPartner(anchor);
+    if (!pick) {
+      this.wisdom.setStatus('No distant high-contrast partner found across agents or >7d gap.');
+      return;
+    }
+    const partner = pick.node;
+    if (partner.agent && !this.enabledAgents.has(partner.agent)) {
+      this.enabledAgents.add(partner.agent);
+      for (const engine of Object.values(this.engines)) {
+        if (engine) engine.setAgents([...this.enabledAgents]);
+      }
+      this.renderRailLayers();
+    }
+
+    const anchorId = String(anchor.id);
+    if (!this.collisionItems.some((item) => String(item.id) === anchorId)) {
+      if (this.collisionItems.length >= 5) this.collisionItems.pop();
+      this.collisionItems.push({
+        id: anchorId,
+        title: String(anchor.title || anchorId),
+        agent: String(anchor.agent || 'hermes'),
+        start: Number(anchor.start || 0),
+        end: Number(anchor.end || anchor.start || 0),
+        cluster_id: anchor.cluster_id
+      });
+    }
+    if (this.collisionItems.length >= 5) {
+      const replaceIdx = this.collisionItems.findIndex((item) => String(item.id) !== anchorId);
+      if (replaceIdx >= 0) this.collisionItems.splice(replaceIdx, 1);
+    }
+    const partnerId = String(partner.id);
+    this.collisionItems.push({
+      id: partnerId,
+      title: String(partner.title || partnerId),
+      agent: String(partner.agent || 'hermes'),
+      start: Number(partner.start || 0),
+      end: Number(partner.end || partner.start || 0),
+      cluster_id: partner.cluster_id
+    });
+
+    this.wisdom.setCollisionItems(this.collisionItems);
+    this.syncCollisionEngine();
+    const sparkBits = [];
+    if (pick.diffAgent) sparkBits.push(`${anchor.agent || 'agent'} × ${partner.agent || 'agent'}`);
+    if (pick.gapDays > 7) sparkBits.push(`${Math.round(pick.gapDays)}d gap`);
+    this.wisdom.setStatus(`Bisociation Spark (${sparkBits.join(' · ') || 'cross-cluster'}): ${partner.title || partnerId}`);
+    this.openDock('wisdom', { wisdomMain: true });
+    if (this.activeEngine && typeof this.activeEngine.flyToSession === 'function') {
+      this.activeEngine.flyToSession(partnerId);
+    }
+  }
+
+  indexSyntheses(items) {
+    this.syntheses = Array.isArray(items) ? items : [];
+    this.synthesesById.clear();
+    this.synthesesByParent.clear();
+    for (const s of this.syntheses) {
+      if (!s || !s.id) continue;
+      this.synthesesById.set(String(s.id), s);
+      const parents = Array.isArray(s.parent_session_ids) ? s.parent_session_ids : [];
+      for (const pid of parents) {
+        const key = String(pid);
+        if (!this.synthesesByParent.has(key)) this.synthesesByParent.set(key, []);
+        this.synthesesByParent.get(key).push(s);
+      }
+    }
+  }
+
+  syncSynthesesEngine() {
+    if (this.engines.strata && typeof this.engines.strata.setSyntheses === 'function') {
+      this.engines.strata.setSyntheses(this.syntheses);
+    }
+  }
+
+  async loadSyntheses() {
+    try {
+      const data = await fetchJson('/api/syntheses');
+      this.indexSyntheses(Array.isArray(data.syntheses) ? data.syntheses : []);
+    } catch (_err) {
+      this.indexSyntheses([]);
+    }
+    this.syncSynthesesEngine();
+  }
+
+  async onWisdomSaved(minted) {
+    this.refreshShelves();
+    if (minted && minted.id) {
+      const next = [minted, ...this.syntheses.filter((s) => String(s.id) !== String(minted.id))];
+      this.indexSyntheses(next);
+      this.syncSynthesesEngine();
+    }
+    await this.loadSyntheses();
+    if (minted && minted.id && this.activeEngine && this.activeView === 'strata') {
+      this.activeEngine.focus({ kind: 'synthesis', id: String(minted.id), parentIds: minted.parent_session_ids || [] });
+    }
+  }
+
   renderDetails() {
     const sel = this.selection;
     const rootEl = this.detailsEl;
@@ -741,8 +1089,107 @@ class StudioShell {
       return;
     }
     const badges = el('div', 'sd-badges');
-    const kindBadge = el('span', 'sd-badge', sel.kind === 'cluster' ? 'idea cluster' : 'session');
+    const badgeLabel = sel.kind === 'cluster'
+      ? 'idea cluster'
+      : (sel.kind === 'question'
+        ? 'standing question'
+        : (sel.kind === 'synthesis' ? 'minted synthesis' : 'session'));
+    const kindBadge = el('span', `sd-badge${sel.kind === 'question' ? ' question' : (sel.kind === 'synthesis' ? ' synthesis' : '')}`, badgeLabel);
     badges.appendChild(kindBadge);
+
+    if (sel.kind === 'synthesis') {
+      this.refresher.clear();
+      const synth = this.synthesesById.get(sel.id) || sel.synthesis;
+      if (!synth) {
+        rootEl.append(el('div', 'sd-title', sel.label), el('div', 'search-empty', 'minted synthesis not found'));
+        return;
+      }
+      if (synth.mode) badges.appendChild(el('span', 'sd-badge', synth.mode));
+      if (synth.prompt_style === 'contradiction_resolution') {
+        badges.appendChild(el('span', 'sd-badge question', 'contradiction → resolution'));
+      }
+      rootEl.appendChild(badges);
+      rootEl.appendChild(el('h2', 'sd-title', `✦ ${synth.title || sel.label}`));
+      if (synth.summary) {
+        rootEl.appendChild(el('p', 'sd-summary', synth.summary));
+      }
+      const dl = el('dl', 'sd-meta');
+      const add = (k, v) => { dl.appendChild(el('dt', null, k)); dl.appendChild(el('dd', null, v ?? '—')); };
+      add('persona', synth.persona_slug || '—');
+      add('parents', `${(synth.parent_session_ids || []).length} sessions`);
+      add('created', synth.created_at ? String(synth.created_at).slice(0, 16).replace('T', ' ') : '—');
+      rootEl.appendChild(dl);
+
+      const parentIds = Array.isArray(synth.parent_session_ids) ? synth.parent_session_ids : [];
+      if (parentIds.length) {
+        const section = el('div', 'sd-section');
+        section.appendChild(el('h3', 'sd-section-title', 'Walkable thought trail (parents)'));
+        for (const pid of parentIds) {
+          const pNode = this.nodesById.get(String(pid));
+          if (pNode) {
+            section.appendChild(this.sessionRow(pNode, pNode.agent || 'parent'));
+          } else {
+            section.appendChild(el('div', 'search-empty', String(pid)));
+          }
+        }
+        rootEl.appendChild(section);
+      }
+
+      const actions = el('div', 'sd-actions');
+      const fly = el('button', 'studio-btn', 'Fly to');
+      fly.type = 'button';
+      fly.addEventListener('click', () => {
+        if (this.activeEngine) this.activeEngine.focus(this.selection);
+      });
+      actions.appendChild(fly);
+      if (synth.filename) {
+        const openBtn = el('button', 'studio-btn primary', 'Open synthesis artifact');
+        openBtn.type = 'button';
+        openBtn.addEventListener('click', () => {
+          this.openDock('wisdom');
+          this.wisdom.openShelf(synth.filename, synth.title || null);
+        });
+        actions.appendChild(openBtn);
+      }
+      rootEl.appendChild(actions);
+      return;
+    }
+
+    if (sel.kind === 'question') {
+      this.refresher.clear();
+      const q = this.favoriteProblems.find((item) => String(item.id) === sel.id);
+      if (!q) {
+        rootEl.append(el('div', 'sd-title', sel.label), el('div', 'search-empty', 'standing question not found'));
+        return;
+      }
+      const matches = (this.questionMatches.byQuestion.get(String(q.id)) || [])
+        .filter((m) => this.enabledAgents.has(String((m.node && m.node.agent) || 'hermes')));
+      const liveHits = matches.filter((m) => m.isLive).length;
+      if (liveHits > 0) {
+        badges.appendChild(el('span', 'sd-badge live', `● ${liveHits} live`));
+      }
+      rootEl.appendChild(badges);
+      rootEl.appendChild(el('h2', 'sd-title', `◆ ${q.question}`));
+      rootEl.appendChild(el(
+        'p',
+        'sd-summary',
+        `${matches.length} gravitationally matched ${matches.length === 1 ? 'session' : 'sessions'}`
+          + (liveHits > 0 ? ` (${liveHits} live collision${liveHits === 1 ? '' : 's'})` : '')
+      ));
+      if (matches.length) {
+        const section = el('div', 'sd-section');
+        section.appendChild(el('h3', 'sd-section-title', 'Closest colliding sessions'));
+        for (const match of matches.slice(0, 12)) {
+          const tag = match.isLive ? 'live' : match.node.agent;
+          section.appendChild(this.sessionRow(match.node, tag));
+        }
+        rootEl.appendChild(section);
+      } else {
+        rootEl.appendChild(el('div', 'search-empty', 'No matching sessions yet — threads light up as sessions touch this question.'));
+      }
+      this.renderActions('');
+      return;
+    }
 
     if (sel.kind === 'session') {
       const node = this.nodesById.get(sel.id);
@@ -787,6 +1234,26 @@ class StudioShell {
         for (const rel of related) {
           const tag = rel.kind === 'semantic' ? `${Math.round((rel.weight || 0) * 100)}%` : rel.kind;
           section.appendChild(this.sessionRow(rel.node, tag));
+        }
+        rootEl.appendChild(section);
+      }
+
+      const mintedList = this.synthesesByParent.get(sel.id) || [];
+      if (mintedList.length) {
+        const section = el('div', 'sd-section');
+        section.appendChild(el('h3', 'sd-section-title', 'Walkable thought trails'));
+        for (const synth of mintedList) {
+          const row = el('button', 'sd-row');
+          row.type = 'button';
+          const dot = el('i');
+          dot.style.color = '#8cf0ff';
+          dot.style.background = '#8cf0ff';
+          row.append(dot, el('span', 'row-title', `✦ ${synth.title}`), el('span', 'row-tag', synth.mode || 'synthesis'));
+          row.addEventListener('click', () => {
+            this.setSelection({ kind: 'synthesis', id: String(synth.id), filename: synth.filename, label: synth.title, synthesis: synth });
+            if (this.activeEngine) this.activeEngine.focus(this.selection);
+          });
+          section.appendChild(row);
         }
         rootEl.appendChild(section);
       }
@@ -884,6 +1351,16 @@ class StudioShell {
       });
       actions.appendChild(copy);
     }
+    if (this.selection && this.selection.kind === 'session') {
+      const node = this.nodesById.get(this.selection.id);
+      const isPinned = this.collisionItems.some((item) => String(item.id) === this.selection.id);
+      const pinBtn = el('button', 'studio-btn', isPinned ? 'Pinned in collision ✓' : '+ Collision tray');
+      pinBtn.type = 'button';
+      pinBtn.addEventListener('click', () => {
+        if (node) this.toggleCollisionNode(node, { openWisdom: false });
+      });
+      actions.appendChild(pinBtn);
+    }
     const wisdom = el('button', 'studio-btn primary', 'Open in Wisdom Library');
     wisdom.type = 'button';
     wisdom.addEventListener('click', () => this.openDock('wisdom'));
@@ -892,6 +1369,7 @@ class StudioShell {
   }
 
   openDock(tab, { wisdomMain = false } = {}) {
+    this.activeDockTab = tab;
     this.dockEl.hidden = false;
     // Compact widths: the dock is an overlay — close the rail so they never
     // cover each other.
@@ -906,12 +1384,177 @@ class StudioShell {
     }
     this.detailsEl.hidden = tab !== 'details';
     this.wisdomPaneEl.hidden = tab !== 'wisdom';
+    this.renderAwayStrip();
     if (tab === 'details') this.renderDetails();
     // Switching to Wisdom does not force the main view — a shelf reading pane
     // stays put across Details↔Wisdom tab changes. Only an explicit command
     // (or a new selection) returns to main.
     if (tab === 'wisdom' && wisdomMain) this.wisdom.showMain();
     this.syncHighlights();
+  }
+
+  computeFallbackAwayBrief() {
+    const routineKeywords = [
+      'routine ledger', 'fleet health', 'watchdog', 'daily pulse',
+      'daily tidy', 'self-review', 'crumpet-unlock-watch',
+      'marketplace deal scan', 'fleet-consolidation-scout', 'dispatcher', 'market desk'
+    ];
+    const nowSec = Math.max(Date.now() / 1000, Number((this.graph && this.graph.generated_at) || 0));
+    const candidates = [];
+    for (const node of this.snapshotNodes) {
+      if (!node || !node.id) continue;
+      const cKey = this.clusterKeyFor(node);
+      const cluster = cKey ? this.lookupCluster(cKey) : null;
+      const role = String((cluster && cluster.role) || '');
+      const src = String(node.source || '').trim().toLowerCase();
+      const hay = `${node.title || ''} ${node.project || ''}`.toLowerCase();
+      if (role.toLowerCase() === 'routine' || src === 'cron' || routineKeywords.some((kw) => hay.includes(kw))) {
+        continue;
+      }
+      const lastTs = Number(node.end || node.start || 0);
+      if (!Number.isFinite(lastTs) || lastTs <= 0) continue;
+      candidates.push({ lastTs, node, cluster });
+    }
+    candidates.sort((a, b) => b.lastTs - a.lastTs || String(a.node.id).localeCompare(String(b.node.id)));
+    if (!candidates.length) return { gap_hours: 0, gap_detected: false, auto_active: false, threads: [] };
+    let gapHours = Math.max(0, (nowSec - candidates[0].lastTs) / 3600);
+    let gapDetected = gapHours >= 6;
+    if (!gapDetected) {
+      const scanUpto = Math.min(candidates.length - 1, 5);
+      for (let i = 0; i < scanUpto; i += 1) {
+        const pairGap = (candidates[i].lastTs - candidates[i + 1].lastTs) / 3600;
+        if (pairGap > 6) {
+          gapHours = pairGap;
+          gapDetected = true;
+          break;
+        }
+      }
+    }
+    const threads = candidates.slice(0, 5).map(({ lastTs, node, cluster }) => ({
+      id: String(node.id),
+      title: String(node.title || node.id),
+      agent: String(node.agent || 'hermes'),
+      last_activity_at: lastTs,
+      cluster_id: cluster ? cluster.id : null,
+      cluster_role: String((cluster && cluster.role) || 'Active Build'),
+      life_cycle: cluster ? this.computeClusterLifecycle(cluster, [node]) : 'Emerging',
+      gap_hours: Math.round(gapHours * 100) / 100
+    }));
+    return {
+      gap_hours: Math.round(gapHours * 100) / 100,
+      gap_detected: gapDetected,
+      auto_active: gapDetected,
+      threads
+    };
+  }
+
+  async loadAwayBrief({ preserveToggle = false } = {}) {
+    let brief = null;
+    try {
+      brief = await fetchJson('/api/away-brief');
+    } catch (_err) {
+      brief = this.computeFallbackAwayBrief();
+    }
+    this.awayBrief = brief || { gap_hours: 0, threads: [] };
+    this.awayThreads = Array.isArray(this.awayBrief.threads) ? this.awayBrief.threads : [];
+    const gapHours = Number(this.awayBrief.gap_hours || 0);
+    if (this.awayToggleBtn) {
+      this.awayToggleBtn.hidden = this.awayThreads.length === 0;
+      this.awayToggleBtn.textContent = gapHours >= 6
+        ? `Since away · ${Math.round(gapHours)}h`
+        : 'Since away';
+      this.awayToggleBtn.title = 'Highlight 3–5 recent non-routine threads (click to toggle full archive)';
+    }
+    const shouldActivate = preserveToggle
+      ? (this.awayActive && this.awayThreads.length > 0)
+      : (this.awayThreads.length > 0 && (gapHours >= 6 || Boolean(this.awayBrief.auto_active)));
+    this.setAwayActive(shouldActivate, { openDock: shouldActivate });
+  }
+
+  syncAwayEngine() {
+    if (!this.activeEngine || typeof this.activeEngine.setAwayFocus !== 'function') return;
+    const ids = this.awayActive ? this.awayThreads.map((t) => String(t.id)) : [];
+    this.activeEngine.setAwayFocus(ids);
+  }
+
+  setAwayActive(active, { openDock = true } = {}) {
+    this.awayActive = Boolean(active) && this.awayThreads.length > 0;
+    if (this.awayToggleBtn) {
+      this.awayToggleBtn.setAttribute('aria-pressed', this.awayActive ? 'true' : 'false');
+      this.awayToggleBtn.classList.toggle('active', this.awayActive);
+    }
+    this.renderAwayStrip();
+    this.syncAwayEngine();
+    if (this.awayActive && openDock) {
+      this.openDock('details');
+    } else if (!this.awayActive && !this.selection && !this.dockEl.hidden && this.activeDockTab === 'details') {
+      this.dockEl.hidden = true;
+      this.syncHighlights();
+    }
+  }
+
+  selectAwayThread(thread) {
+    if (!thread || !thread.id) return;
+    const sid = String(thread.id);
+    if (thread.agent && !this.enabledAgents.has(thread.agent)) {
+      this.enabledAgents.add(thread.agent);
+      for (const engine of Object.values(this.engines)) {
+        if (engine) engine.setAgents([...this.enabledAgents]);
+      }
+      this.renderRailLayers();
+    }
+    this.setSelection({ kind: 'session', id: sid, label: thread.title || sid });
+    this.openDock('details');
+    if (this.activeEngine) this.activeEngine.focus(this.selection);
+  }
+
+  renderAwayStrip() {
+    if (!this.awayDockEl) return;
+    if (!this.awayActive || !this.awayThreads.length || this.activeDockTab !== 'details') {
+      this.awayDockEl.hidden = true;
+      this.awayDockEl.replaceChildren();
+      return;
+    }
+
+    const head = el('div', 'away-strip-head');
+    head.appendChild(el('h3', 'away-strip-title', 'Pick up where you left off'));
+    const meta = el('div', 'away-strip-meta');
+    const gapHours = Number((this.awayBrief && this.awayBrief.gap_hours) || 0);
+    const gapText = gapHours >= 6 ? `${gapHours.toFixed(1)}h gap` : 'recent focus';
+    meta.appendChild(el('span', 'away-strip-gap', gapText));
+    const fullBtn = el('button', 'away-strip-all', 'Full archive');
+    fullBtn.type = 'button';
+    fullBtn.addEventListener('click', () => this.setAwayActive(false));
+    meta.appendChild(fullBtn);
+    head.appendChild(meta);
+
+    const list = el('div', 'away-strip-list');
+    for (const thread of this.awayThreads) {
+      const sid = String(thread.id);
+      const item = el('button', 'away-item');
+      item.type = 'button';
+      if (this.selection && this.selection.kind === 'session' && this.selection.id === sid) {
+        item.classList.add('is-selected');
+      }
+      const dot = el('i', 'away-item-dot');
+      const hex = AGENT_HEX[thread.agent] || '#f2f3f7';
+      dot.style.color = hex;
+      dot.style.background = hex;
+      const title = el('span', 'away-item-title', thread.title || sid);
+      const tags = el('span', 'away-item-tags');
+      if (thread.cluster_role) {
+        tags.appendChild(el('span', 'away-item-tag is-role', thread.cluster_role));
+      }
+      if (thread.life_cycle) {
+        tags.appendChild(el('span', 'away-item-tag', thread.life_cycle));
+      }
+      item.append(dot, title, tags);
+      item.addEventListener('click', () => this.selectAwayThread(thread));
+      list.appendChild(item);
+    }
+
+    this.awayDockEl.replaceChildren(head, list);
+    this.awayDockEl.hidden = false;
   }
 
   toggleTimeline() {
@@ -947,7 +1590,7 @@ class StudioShell {
   }
 
   renderRailLayers() {
-    const pane = this.railLayers;
+    const pane = this.railLayersControls;
     pane.replaceChildren();
 
     if (this.activeView === 'strata' && this.engines.strata) {
@@ -1024,6 +1667,177 @@ class StudioShell {
       chips.appendChild(chip);
     }
     pane.appendChild(chips);
+    this.renderRailQuestions();
+  }
+
+  recomputeQuestionMatches() {
+    if (!this.questionMatcher) return;
+    const combined = [...this.nodesById.values()];
+    this.questionMatches = this.questionMatcher.match(
+      this.favoriteProblems,
+      combined,
+      this.clustersById
+    );
+    if (this.selection && this.selection.kind === 'question') {
+      const matches = this.questionMatches.byQuestion.get(this.selection.id) || [];
+      this.selection.sessionIds = matches.slice(0, 12).map((m) => m.id);
+      this.wisdom.setSelection(this.selection);
+    }
+  }
+
+  syncFavoriteProblemsEngine() {
+    if (this.engines.strata && typeof this.engines.strata.setFavoriteProblems === 'function') {
+      this.engines.strata.setFavoriteProblems(this.favoriteProblems);
+    }
+  }
+
+  setQuestionError(message) {
+    if (!this.questionErrorEl) return;
+    const text = String(message || '').trim();
+    this.questionErrorEl.textContent = text;
+    this.questionErrorEl.hidden = !text;
+  }
+
+  async loadFavoriteProblems() {
+    try {
+      const data = await fetchJson('/api/favorite-problems');
+      this.favoriteProblemsAvailable = true;
+      this.favoriteProblems = Array.isArray(data.questions) ? data.questions : [];
+      this.favoriteProblemsConfig = {
+        minRecommended: Number(data.min_recommended || 5),
+        maxCount: Number(data.max_count || 12)
+      };
+      this.setQuestionError('');
+    } catch (_err) {
+      this.favoriteProblemsAvailable = false;
+      this.favoriteProblems = [];
+    }
+    this.recomputeQuestionMatches();
+    this.syncFavoriteProblemsEngine();
+    this.renderRailQuestions();
+  }
+
+  async addFavoriteProblem() {
+    if (!this.questionInputEl) return;
+    const text = this.questionInputEl.value.trim();
+    if (!text) return;
+    this.setQuestionError('');
+    this.questionInputEl.disabled = true;
+    if (this.questionAddBtn) this.questionAddBtn.disabled = true;
+    try {
+      const data = await fetchJson('/api/favorite-problems', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'add', question: text })
+      });
+      this.favoriteProblems = Array.isArray(data.questions) ? data.questions : [];
+      this.questionInputEl.value = '';
+      this.recomputeQuestionMatches();
+      this.syncFavoriteProblemsEngine();
+      this.renderRailQuestions();
+    } catch (error) {
+      this.setQuestionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      this.questionInputEl.disabled = false;
+      this.renderRailQuestions();
+      this.questionInputEl.focus();
+    }
+  }
+
+  async deleteFavoriteProblem(id) {
+    const qid = String(id || '');
+    if (!qid) return;
+    this.setQuestionError('');
+    try {
+      const data = await fetchJson('/api/favorite-problems', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'delete', id: qid })
+      });
+      this.favoriteProblems = Array.isArray(data.questions) ? data.questions : [];
+      if (this.selection && this.selection.kind === 'question' && this.selection.id === qid) {
+        this.selection = null;
+        this.wisdom.setSelection(null);
+        this.renderDetails();
+      }
+      this.recomputeQuestionMatches();
+      this.syncFavoriteProblemsEngine();
+      this.renderRailQuestions();
+    } catch (error) {
+      this.setQuestionError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async focusFavoriteProblem(q) {
+    if (!q || !q.id) return;
+    if (this.activeView !== 'strata') {
+      await this.switchView('strata');
+    }
+    this.setSelection({ kind: 'question', id: String(q.id), label: q.question });
+    this.openDock('details');
+    if (this.activeEngine) this.activeEngine.focus(this.selection);
+    if (window.innerWidth <= 720) {
+      this.railEl.hidden = true;
+      this.railToggle.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  renderRailQuestions() {
+    if (!this.questionListEl) return;
+    const count = this.favoriteProblems.length;
+    const maxCount = this.favoriteProblemsConfig.maxCount || 12;
+    if (this.questionsCountEl) {
+      this.questionsCountEl.textContent = `${count}/${maxCount}`;
+    }
+    const atLimit = !this.favoriteProblemsAvailable || count >= maxCount;
+    if (this.questionAddBtn) this.questionAddBtn.disabled = atLimit;
+    if (this.questionInputEl) {
+      this.questionInputEl.disabled = !this.favoriteProblemsAvailable || count >= maxCount;
+      this.questionInputEl.placeholder = count >= maxCount
+        ? '12 standing questions pinned'
+        : 'Pin a standing question…';
+    }
+
+    this.questionListEl.replaceChildren();
+    if (!this.favoriteProblemsAvailable) {
+      this.questionListEl.appendChild(el('div', 'search-empty', 'Standing Questions API unavailable (static mode).'));
+      return;
+    }
+    if (!count) {
+      this.questionListEl.appendChild(el('div', 'search-empty', 'Pin 5–12 open questions to form gravity wells.'));
+      return;
+    }
+
+    for (const q of this.favoriteProblems) {
+      const qid = String(q.id);
+      const row = el('div', 'question-row');
+      if (this.selection && this.selection.kind === 'question' && this.selection.id === qid) {
+        row.classList.add('is-selected');
+      }
+
+      const main = el('button', 'question-row-main');
+      main.type = 'button';
+      const title = el('span', 'question-row-title', q.question);
+      const matches = (this.questionMatches.byQuestion.get(qid) || [])
+        .filter((m) => this.enabledAgents.has(String((m.node && m.node.agent) || 'hermes')));
+      const liveHits = matches.filter((m) => m.isLive).length;
+      const countText = liveHits > 0 ? `${matches.length} · ${liveHits} live` : String(matches.length);
+      const badge = el('span', `question-row-count${liveHits > 0 ? ' has-live' : ''}`, countText);
+      main.append(title, badge);
+      main.addEventListener('click', () => this.focusFavoriteProblem(q));
+
+      const remove = el('button', 'question-remove-btn', '×');
+      remove.type = 'button';
+      remove.title = 'Remove standing question';
+      remove.setAttribute('aria-label', `Remove standing question: ${q.question}`);
+      remove.addEventListener('click', (event) => {
+        event.stopPropagation();
+        this.deleteFavoriteProblem(qid);
+      });
+
+      row.append(main, remove);
+      this.questionListEl.appendChild(row);
+    }
   }
 
   setColorMode(mode) {

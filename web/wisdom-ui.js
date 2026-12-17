@@ -276,6 +276,9 @@ export class WisdomDrawer {
     this.resolveSession = typeof options.resolveSession === 'function' ? options.resolveSession : null;
     this.onHighlight = typeof options.onHighlight === 'function' ? options.onHighlight : null;
     this.onFlyTo = typeof options.onFlyTo === 'function' ? options.onFlyTo : null;
+    this.onCollisionRemove = typeof options.onCollisionRemove === 'function' ? options.onCollisionRemove : null;
+    this.onCollisionClear = typeof options.onCollisionClear === 'function' ? options.onCollisionClear : null;
+    this.onSurpriseCollision = typeof options.onSurpriseCollision === 'function' ? options.onSurpriseCollision : null;
     this.selectionEl = root.querySelector('#wisdom-selection');
     this.statusEl = root.querySelector('#wisdom-status');
     this.errorEl = root.querySelector('#wisdom-error');
@@ -288,6 +291,13 @@ export class WisdomDrawer {
     this.curateButton = root.querySelector('#wisdom-curate');
     this.reframeButton = root.querySelector('#wisdom-reframe');
     this.saveButton = root.querySelector('#wisdom-save');
+    this.collisionCountEl = root.querySelector('#collision-count');
+    this.collisionSparkButton = root.querySelector('#collision-spark');
+    this.collisionClearButton = root.querySelector('#collision-clear');
+    this.collisionListEl = root.querySelector('#collision-tray-list');
+    this.collisionContradictionEl = root.querySelector('#collision-contradiction');
+    this.collisionSynthesizeButton = root.querySelector('#collision-synthesize');
+    this.collisionItems = [];
     if (!root.querySelector('[data-mode="critique"]')) {
       const modeToggle = root.querySelector('.mode-toggle')
         || (root.querySelector('[data-mode]') && root.querySelector('[data-mode]').parentElement);
@@ -330,19 +340,38 @@ export class WisdomDrawer {
     this.curateButton.addEventListener('click', () => this.curate(true));
     this.reframeButton.addEventListener('click', () => this.reframe());
     this.saveButton.addEventListener('click', () => this.save());
+    if (this.collisionSparkButton) {
+      this.collisionSparkButton.addEventListener('click', () => {
+        if (this.onSurpriseCollision) this.onSurpriseCollision();
+      });
+    }
+    if (this.collisionClearButton) {
+      this.collisionClearButton.addEventListener('click', () => {
+        if (this.onCollisionClear) this.onCollisionClear();
+      });
+    }
+    if (this.collisionSynthesizeButton) {
+      this.collisionSynthesizeButton.addEventListener('click', () => this.synthesizeCollision());
+    }
     this.personaSelect.addEventListener('change', () => this.updateActionState());
     for (const button of this.modeButtons) {
       button.addEventListener('click', () => this.setMode(button.dataset.mode));
     }
     this.shelfBackButton.addEventListener('click', () => this.showMain());
     this.loadPersonas();
+    this.renderCollisionTray();
     this.updateActionState();
   }
 
   // Idempotent selection setter: same kind+id keeps the curated state intact.
   setSelection(selection) {
     const next = selection
-      ? { kind: selection.kind, id: String(selection.id), label: selection.label || String(selection.id) }
+      ? {
+        kind: selection.kind,
+        id: String(selection.id),
+        label: selection.label || String(selection.id),
+        sessionIds: Array.isArray(selection.sessionIds) ? selection.sessionIds.map(String) : null
+      }
       : null;
     if (next && this.selection && next.kind === this.selection.kind && next.id === this.selection.id) {
       return;
@@ -548,12 +577,88 @@ export class WisdomDrawer {
     this.updateActionState();
   }
 
+  setCollisionItems(items) {
+    this.collisionItems = Array.isArray(items) ? items.slice(0, 5) : [];
+    this.renderCollisionTray();
+    this.updateActionState();
+  }
+
+  renderCollisionTray() {
+    if (!this.collisionListEl) return;
+    const count = this.collisionItems.length;
+    if (this.collisionCountEl) {
+      this.collisionCountEl.textContent = `${count}/5`;
+      this.collisionCountEl.classList.toggle('is-ready', count >= 2);
+    }
+    if (this.collisionClearButton) {
+      this.collisionClearButton.hidden = count === 0;
+    }
+    this.collisionListEl.replaceChildren();
+    if (!count) {
+      this.collisionListEl.appendChild(
+        emptyNote('Pin 2–5 marbles with Shift+Click, or trigger Surprise collision.')
+      );
+      return;
+    }
+    for (const item of this.collisionItems) {
+      const sid = String(item.id);
+      const row = document.createElement('div');
+      row.className = 'collision-item';
+
+      const main = document.createElement('button');
+      main.type = 'button';
+      main.className = 'collision-item-main';
+      main.title = `${item.agent || 'agent'} · ${item.title || sid}`;
+      const dot = document.createElement('i');
+      dot.className = 'collision-item-dot';
+      const hex = AGENT_HEX[item.agent] || '#f2f3f7';
+      dot.style.color = hex;
+      dot.style.background = hex;
+
+      const title = document.createElement('span');
+      title.className = 'collision-item-title';
+      title.textContent = item.title || sid;
+
+      const meta = document.createElement('span');
+      meta.className = 'collision-item-meta';
+      const dateStr = Number.isFinite(Number(item.end || item.start)) && Number(item.end || item.start) > 0
+        ? new Date(Number(item.end || item.start) * 1000).toISOString().slice(0, 10)
+        : '';
+      meta.textContent = [item.agent || 'agent', dateStr].filter(Boolean).join(' · ');
+
+      main.append(dot, title, meta);
+      main.addEventListener('click', () => {
+        if (this.onFlyTo) this.onFlyTo(sid);
+      });
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'collision-item-remove';
+      remove.textContent = '×';
+      remove.title = 'Unpin from collision tray';
+      remove.setAttribute('aria-label', `Unpin ${item.title || sid}`);
+      remove.addEventListener('click', (event) => {
+        event.stopPropagation();
+        if (this.onCollisionRemove) this.onCollisionRemove(sid);
+      });
+
+      row.append(main, remove);
+      this.collisionListEl.appendChild(row);
+    }
+  }
+
   updateActionState() {
     const activeCount = this.activeCount();
     this.curateButton.disabled = this.busy || !this.selection;
     this.reframeButton.disabled = this.busy || !this.selection || !activeCount || !this.personaSelect.value;
     this.saveButton.disabled = this.busy || !this.output;
     this.personaSelect.disabled = this.busy;
+    if (this.collisionSynthesizeButton) {
+      this.collisionSynthesizeButton.disabled = this.busy || this.collisionItems.length < 2 || this.collisionItems.length > 5;
+    }
+    if (this.collisionSparkButton) this.collisionSparkButton.disabled = this.busy;
+    if (this.collisionClearButton) this.collisionClearButton.disabled = this.busy;
+    if (this.collisionContradictionEl) this.collisionContradictionEl.disabled = this.busy;
     for (const button of this.modeButtons) button.disabled = this.busy;
     for (const toggle of this.blocksEl.querySelectorAll('.wisdom-block-toggle')) {
       toggle.disabled = this.busy;
@@ -746,8 +851,8 @@ export class WisdomDrawer {
     this.updateActiveCount();
   }
 
-  async curate(force = false) {
-    if (!this.selection || (this.busy && !force)) return;
+  async curate(force = false, { strictSlice = false } = {}) {
+    if (!this.selection || (this.busy && !force)) return false;
     const seq = ++this.curateSeq;
     const token = this.selectionToken;
     this.beginOperation();
@@ -763,13 +868,20 @@ export class WisdomDrawer {
     this.saveStatusEl.textContent = '';
     this.renderBlocks('Curating bounded transcript slice…');
     this.setStatus('Curating bounded transcript slice…');
+    const isCollision = this.selection.kind === 'collision' || strictSlice;
     const payload = this.selection.kind === 'session'
       ? { session_ids: [this.selection.id], limit: 10 }
-      : { cluster_id: this.selection.id, limit: 10 };
+      : (Array.isArray(this.selection.sessionIds) && this.selection.sessionIds.length
+        ? {
+          session_ids: this.selection.sessionIds.slice(0, 10),
+          limit: Math.max(5, Math.min(10, this.selection.sessionIds.length)),
+          ...(isCollision ? { strict_slice: true } : {})
+        }
+        : { cluster_id: this.selection.id, limit: 10 });
     try {
       const data = await this.post('/api/curate', payload);
       // Stale if a newer curate ran OR the selection changed mid-flight.
-      if (seq !== this.curateSeq || token !== this.selectionToken) return;
+      if (seq !== this.curateSeq || token !== this.selectionToken) return false;
       this.blocks = Array.isArray(data.blocks) ? data.blocks : [];
       this.sessionIds = Array.isArray(data.session_ids) ? data.session_ids : [];
       this.excluded = new Set();
@@ -778,20 +890,54 @@ export class WisdomDrawer {
       const lane = data.lane && data.lane.name ? ` · ${data.lane.name}${data.lane.model ? `/${data.lane.model}` : ''}` : '';
       const missing = Array.isArray(data.missing) && data.missing.length ? ` · ${data.missing.length} missing` : '';
       this.setStatus(`Curated ${this.blocks.length} blocks from ${this.sessionIds.length} sessions${lane}${missing}.`);
+      return true;
     } catch (error) {
-      if (seq !== this.curateSeq || token !== this.selectionToken) return;
+      if (seq !== this.curateSeq || token !== this.selectionToken) return false;
       this.blocks = [];
       this.sessionIds = [];
       this.excluded = new Set();
       this.renderBlocks('Curation unavailable.');
       this.setStatus('Curation unavailable.');
       this.showError('Curation failed', error);
+      return false;
     } finally {
       this.endOperation();
     }
   }
 
-  async reframe() {
+  async synthesizeCollision() {
+    if (this.busy) return;
+    if (this.collisionItems.length < 2 || this.collisionItems.length > 5) {
+      this.showError('Collision unavailable', new Error('Pin 2 to 5 marbles before synthesizing a collision.'));
+      return;
+    }
+    const ids = this.collisionItems.map((item) => String(item.id));
+    const names = this.collisionItems.map((item) => item.title || item.id).slice(0, 2).join(' × ');
+    const label = ids.length > 2 ? `${names} (+${ids.length - 2})` : names;
+    this.setSelection({
+      kind: 'collision',
+      id: ids.join('+'),
+      label: `Collision: ${label}`,
+      sessionIds: ids
+    });
+    const curated = await this.curate(true, { strictSlice: true });
+    if (!curated || !this.activeCount()) return;
+    await this.loadPersonas();
+    if (!this.personaSelect.value && this.personaSelect.options.length) {
+      this.personaSelect.value = this.personaSelect.options[0].value;
+      this.updateActionState();
+    }
+    if (!this.personaSelect.value) {
+      this.showError('Collision synthesis unavailable', new Error('no persona lens available'));
+      return;
+    }
+    const promptStyle = this.collisionContradictionEl && this.collisionContradictionEl.checked
+      ? 'contradiction_resolution'
+      : 'standard';
+    await this.reframe({ promptStyle });
+  }
+
+  async reframe({ promptStyle = null } = {}) {
     if (!this.selection || this.busy) return;
     const submitted = this.activeBlocks();
     if (!submitted.length) {
@@ -806,14 +952,19 @@ export class WisdomDrawer {
     }
     const token = this.selectionToken;
     const mode = this.mode;
+    const effectiveStyle = promptStyle
+      || (this.collisionContradictionEl && this.collisionContradictionEl.checked ? 'contradiction_resolution' : 'standard');
     this.beginOperation();
     this.clearError();
-    this.setStatus(`Rotating ${mode} lens…`);
+    this.setStatus(effectiveStyle === 'contradiction_resolution'
+      ? `Colliding contradictions via ${mode} lens…`
+      : `Rotating ${mode} lens…`);
     try {
       const data = await this.post('/api/reframe', {
         blocks: submitted,
         persona_slug: personaSlug,
-        mode
+        mode,
+        prompt_style: effectiveStyle
       });
       if (token !== this.selectionToken) return;
       const output = data[mode] || data.output || '';
@@ -837,7 +988,16 @@ export class WisdomDrawer {
         this.hoverIds = null;
         this.pinnedIds = null;
       }
-      this.generation = { persona_slug: personaSlug, mode, sessionIds: submittedIds };
+      const parentSessionIds = this.selection.kind === 'collision' && Array.isArray(this.selection.sessionIds)
+        ? [...new Set([...this.selection.sessionIds.map(String), ...submittedIds])]
+        : submittedIds;
+      this.generation = {
+        persona_slug: personaSlug,
+        mode,
+        prompt_style: effectiveStyle,
+        sessionIds: submittedIds,
+        parentSessionIds
+      };
       renderMarkdown(this.outputEl, this.output, this.markdownContext());
       this.syncHighlight();
       this.saveStatusEl.textContent = '';
@@ -859,19 +1019,32 @@ export class WisdomDrawer {
   async save() {
     if (!this.output || this.busy) return;
     const generation = this.generation
-      || { persona_slug: this.personaSelect.value, mode: this.mode, sessionIds: this.sessionIds };
+      || {
+        persona_slug: this.personaSelect.value,
+        mode: this.mode,
+        prompt_style: (this.collisionContradictionEl && this.collisionContradictionEl.checked) ? 'contradiction_resolution' : 'standard',
+        sessionIds: this.sessionIds,
+        parentSessionIds: (this.selection && Array.isArray(this.selection.sessionIds) && this.selection.sessionIds.length)
+          ? this.selection.sessionIds
+          : this.sessionIds
+      };
     // Label the artifact with the persona that generated it, not whatever the
     // dropdown happens to show now.
     const genOption = [...this.personaSelect.options].find((o) => o.value === generation.persona_slug);
     const personaName = (genOption && genOption.textContent) || generation.persona_slug || 'persona';
     const title = `${this.selection.label} · ${generation.mode} · ${personaName}`.slice(0, 140);
+    const parentSessionIds = [...new Set(
+      (generation.parentSessionIds || generation.sessionIds || this.sessionIds || []).map(String).filter(Boolean)
+    )];
     const metadata = {
       selection_kind: this.selection.kind,
       selection_id: this.selection.id,
       selection_label: this.selection.label,
       mode: generation.mode,
+      prompt_style: generation.prompt_style || 'standard',
       persona_slug: generation.persona_slug,
-      session_ids: generation.sessionIds || this.sessionIds
+      session_ids: generation.sessionIds || this.sessionIds,
+      parent_session_ids: parentSessionIds
     };
     if (this.selection.kind === 'cluster') metadata.cluster_id = this.selection.id;
     const token = this.selectionToken;
@@ -883,8 +1056,10 @@ export class WisdomDrawer {
       const data = await this.post('/api/save', { title, content, metadata });
       if (token !== this.selectionToken) return;
       this.saveStatusEl.textContent = `saved: ${data.filename || data.path || 'shelf artifact'}`;
-      this.setStatus('Saved to the local Wisdom Library shelf.');
-      if (this.onSaved) this.onSaved(data.filename || '');
+      this.setStatus(data.synthesis
+        ? 'Minted Synthesis Marble & saved to local Wisdom Library shelf.'
+        : 'Saved to the local Wisdom Library shelf.');
+      if (this.onSaved) this.onSaved(data.filename || '', data.synthesis || null);
     } catch (error) {
       if (token !== this.selectionToken) return;
       this.saveStatusEl.textContent = '';

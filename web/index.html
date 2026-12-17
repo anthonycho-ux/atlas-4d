@@ -677,9 +677,12 @@
       </header>
 
       <div id="studio-switchboard" class="studio-glass">
-        <div class="seg" role="tablist" aria-label="Studio view">
-          <button class="seg-btn" type="button" role="tab" data-view="strata" aria-selected="true">Strata</button>
-          <button class="seg-btn" type="button" role="tab" data-view="gps" aria-selected="false">Semantic GPS</button>
+        <div class="switchboard-row">
+          <div class="seg" role="tablist" aria-label="Studio view">
+            <button class="seg-btn" type="button" role="tab" data-view="strata" aria-selected="true">Strata</button>
+            <button class="seg-btn" type="button" role="tab" data-view="gps" aria-selected="false">Semantic GPS</button>
+          </div>
+          <button id="away-toggle" class="away-pill" type="button" aria-pressed="false" hidden>Since away</button>
         </div>
         <div id="studio-context" aria-live="polite"></div>
       </div>
@@ -689,7 +692,23 @@
           <button class="rail-tab active" type="button" role="tab" data-rail="layers" aria-selected="true">Layers</button>
           <button class="rail-tab" type="button" role="tab" data-rail="shelves" aria-selected="false">Shelves</button>
         </div>
-        <div id="rail-layers" class="rail-pane" role="tabpanel"></div>
+        <div id="rail-layers" class="rail-pane" role="tabpanel">
+          <div id="rail-layers-controls"></div>
+          <section id="rail-questions" class="rail-questions" aria-label="Standing questions">
+            <div class="rail-questions-head">
+              <span class="pane-label">Standing questions</span>
+              <span id="rail-questions-count" class="rail-questions-count">0/12</span>
+            </div>
+            <form id="question-form" class="question-form">
+              <input id="question-input" type="text" maxlength="240"
+                     placeholder="Pin a standing question…" aria-label="New standing question"
+                     autocomplete="off" spellcheck="false">
+              <button id="question-add" type="submit" title="Pin standing question">+</button>
+            </form>
+            <div id="question-error" class="question-error" role="alert" hidden></div>
+            <div id="question-list" class="question-list"></div>
+          </section>
+        </div>
         <div id="rail-shelves" class="rail-pane" role="tabpanel" hidden></div>
       </aside>
 
@@ -704,7 +723,7 @@
           <button id="cmd-timeline" class="cmd-chip" type="button" aria-expanded="false" aria-controls="studio-timeline" hidden>Timeline</button>
         </div>
         <div id="studio-results" role="listbox" aria-label="Search results" hidden></div>
-        <div id="studio-hint">Scroll zoom · Drag orbit · Double-click fly-to</div>
+        <div id="studio-hint">Scroll zoom · Drag orbit · Double-click fly-to · Shift+Click collide</div>
       </div>
 
       <div id="studio-timeline" class="studio-glass" hidden></div>
@@ -715,6 +734,7 @@
           <button class="dock-tab" type="button" role="tab" data-dock="wisdom" aria-selected="false">Wisdom</button>
           <button id="dock-close" type="button" aria-label="Close panel">×</button>
         </div>
+        <section id="dock-away" class="away-strip" aria-label="Pick up where you left off" hidden></section>
         <div id="dock-details" class="dock-pane" role="tabpanel"></div>
         <div id="dock-wisdom" class="dock-pane" role="tabpanel" hidden>
           <section id="wisdom-drawer" aria-labelledby="wisdom-heading">
@@ -728,6 +748,28 @@
             <div id="wisdom-status" aria-live="polite">Ready.</div>
 
             <div id="wisdom-main">
+              <section id="wisdom-collision-section" class="wisdom-section collision-section" aria-label="Atomic Collision Tray">
+                <div class="wisdom-section-head">
+                  <div class="collision-head-title">
+                    <h3>Collision Tray</h3>
+                    <span id="collision-count" class="collision-count">0/5</span>
+                  </div>
+                  <div class="collision-head-actions">
+                    <button id="collision-spark" class="studio-btn collision-btn" type="button" title="Bisociation Spark: pair active marble with a distant high-contrast marble">Surprise collision</button>
+                    <button id="collision-clear" class="studio-btn collision-btn" type="button" hidden>Clear</button>
+                  </div>
+                </div>
+                <p class="collision-hint">Shift+Click 2–5 marbles across any cluster, agent, or stratum to collide them.</p>
+                <div id="collision-tray-list" class="collision-tray-list"><div class="search-empty">Pin 2–5 marbles with Shift+Click, or trigger Surprise collision.</div></div>
+                <div class="collision-synth-bar">
+                  <label class="collision-prompt-label">
+                    <input id="collision-contradiction" type="checkbox">
+                    <span>Contradiction → Resolution</span>
+                  </label>
+                  <button id="collision-synthesize" class="studio-btn primary" type="button" disabled>Synthesize collision</button>
+                </div>
+              </section>
+
               <section class="wisdom-section" aria-label="Curated memory blocks">
                 <div class="wisdom-section-head">
                   <h3>Memory blocks</h3>
