@@ -4,6 +4,10 @@
 
 Step away from your terminal for three days and you come back to hundreds of dead transcripts, half-finished branches, and forgotten breakthroughs. Atlas 4D turns scattered local agent histories into a navigable 3D memory field, a visual session refresher, and a lens-driven Wisdom Library — running strictly on `127.0.0.1` with zero frontend build step.
 
+![Atlas 4D Demo — Survey, Step Inside, Value/Agent Layers & Wisdom Lenses](docs/images/atlas-4d-demo.webp)
+
+*Recorded strictly against the sanitized public graph (`web/graph.json`): Survey orbit → Step inside & Session Story Arc → Value/Agent layers & Wisdom lenses → Reset view · [Download 1280×720 MP4](docs/images/atlas-4d-demo.mp4)*
+
 ![Atlas 4D — Inside Out Memory Field & Amber Strata](docs/images/atlas-4d-survey.png)
 
 ---
